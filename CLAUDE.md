@@ -1,0 +1,211 @@
+# CLAUDE.md — Constitución de `autonomous-ap-reconciler`
+
+## 0. Propósito
+PoC de grado producción y escala reducida: un agente LLM concilia facturas contra Órdenes de Compra (OC)
+y paga a proveedores, protegido por un core transaccional determinista.
+
+**Principio rector: el LLM propone, el core decide.** Ninguna garantía financiera (monto, cuenta destino,
+unicidad del pago, umbrales) depende de que el LLM acierte. Ante cualquier duda, el sistema falla
+cerrado: no paga y escala a un humano.
+
+El repo debe poder recorrerse en 15 minutos. La compacidad es un requisito, no una preferencia.
+
+## 1. Roles y reglas de trabajo
+- **Claude**: planificador y revisor. Autor de `CLAUDE.md` y `specs/`.
+- **Antigravity**: implementador. Ejecuta un slice por vez, en orden `001 → 005`.
+- **Owner humano**: único que aprueba cambios a esta constitución o a criterios de aceptación.
+
+Reglas para el implementador:
+1. Implementa **solo** el slice activo. No adelantes trabajo de slices futuros.
+2. **No modifiques** `CLAUDE.md`, `specs/**` ni los criterios de aceptación. Si un criterio es imposible,
+   ambiguo o contradictorio, detente y reporta `BLOCKER: <descripción>`; no lo reinterpretes.
+3. **Tests protegidos**: `tests/test_architecture.py`, todo test marcado `@pytest.mark.safety` y los campos
+   `expected_*` de `evals/cases.json` no se borran, no se saltan (`skip`, `xfail`, `-k` en CI) ni se
+   debilitan una vez mergeados. Solo se agregan casos nuevos.
+4. **TDD**: escribe primero los tests que lista el spec, confirma que fallan, luego implementa.
+5. No agregues dependencias fuera de §9 ni archivos de producción fuera del árbol de §2.
+6. Un slice está terminado solo cuando su comando de verificación pasa completo (ver §12).
+7. Entorno gestionado **exclusivamente con `uv`**: dependencias con `uv add` / `uv add --dev`, ejecución
+   con `uv run`. Prohibido `pip install` y editar `uv.lock` a mano.
+
+## 2. Arquitectura (árbol cerrado)
+```
+app/domain.py                Reglas financieras puras (sin I/O, sin frameworks)
+app/application.py           Puerto Repository + APService: casos de uso, transacciones, idempotencia, audit
+app/adapters/schema.sql      DDL
+app/adapters/seed.sql        Datos demo
+app/adapters/sqlite_repo.py  Único lugar con SQL ejecutado
+app/adapters/llm_client.py   AnthropicLLM + fakes deterministas
+app/agent/tools.py           ACL: contratos y gateway de tools
+app/agent/orchestrator.py    Puerto LLMClient + loop agéntico + failsafe
+app/agent/prompts.py         Único lugar con prompts
+app/cli.py                   Composición raíz (único que instancia adapters)
+evals/cases.json, evals/run_evals.py
+```
+Los `__init__.py` de `app/`, `app/adapters/`, `app/agent/` y `evals/` existen y están vacíos.
+
+Límite duro: **≤ 15 archivos de producción no vacíos** bajo `app/` y `evals/`. `test_architecture.py`
+verifica que cada archivo exista en la lista permitida. Agrupa por cohesión: nada de un archivo por DTO,
+excepción o interfaz.
+
+### Dependencias permitidas (solo hacia adentro)
+```
+app.cli ──► app.adapters ──► app.agent ──► app.application ──► app.domain
+```
+| Módulo | Puede importar | Prohibido |
+|---|---|---|
+| `app.domain` | stdlib: `dataclasses`, `enum`, `typing`, `datetime`, `__future__` | cualquier `app.*`, `pydantic`, `sqlite3`, `anthropic`, I/O |
+| `app.application` | `app.domain`, stdlib (`hashlib`, `json`, `contextlib`, `uuid`…) | `sqlite3`, `psycopg`, `pydantic`, `anthropic`, `app.agent`, `app.adapters`, `app.cli` |
+| `app.agent` | `app.application`, `app.domain`, `pydantic`, stdlib | `sqlite3`, `psycopg`, `anthropic`, `app.adapters`, `app.cli` |
+| `app.adapters` | todo lo anterior + `sqlite3`, `anthropic` | `app.cli` |
+| `app.cli`, `evals` | todo | — |
+
+`adapters/llm_client.py` implementa el puerto `LLMClient` definido en `agent/orchestrator.py`;
+`app.agent` jamás importa `app.adapters`.
+
+## 3. Reglas de dinero
+- Todo monto es `int` en centavos (`amount_cents`). **Prohibido `float`** en `domain`, `application` y
+  en el esquema SQL. El formateo a `1,234.56` ocurre solo en `cli.py`.
+- Única moneda soportada: `USD`. Cualquier otra → `ESCALATE / CURRENCY_NOT_SUPPORTED`.
+- Pago automático solo si `amount_cents <= 500_000` (5,000.00 USD).
+- Tolerancia contra OC: pagable solo si `invoice_cents * 10_000 <= po_cents * 10_200` (+2%, aritmética
+  entera, sin porcentajes en coma flotante). Facturar por debajo de la OC está permitido.
+- Las constantes viven solo en `domain.py`: `SUPPORTED_CURRENCY`, `AUTO_APPROVAL_LIMIT_CENTS`,
+  `VARIANCE_TOLERANCE_BPS`.
+
+## 4. Reglas SQL y persistencia
+1. SQL solo en `app/adapters/sqlite_repo.py` y `*.sql`.
+2. 100% parametrizado con `?`. **Prohibido** construir sentencias con f-strings, `+`, `%` o `.format`
+   (lo verifica `test_architecture.py`).
+3. Cada conexión ejecuta `PRAGMA foreign_keys = ON`.
+4. La escritura de un pago es **una sola transacción `BEGIN IMMEDIATE`**: insert en `payments` + 2 filas
+   en `ledger_entries` + `invoices.status = 'PAID'`. Todo o nada.
+5. `payments`, `ledger_entries` y `agent_audit_log` son inmutables (triggers). Nunca `UPDATE`/`DELETE`.
+6. Los constraints de la DB son la última línea de defensa, no la única: la aplicación valida antes, y si
+   igual salta un `IntegrityError` en una carrera, relee y responde de forma idempotente.
+7. Timestamps en UTC ISO-8601 vía `Clock` inyectado (determinismo en tests).
+
+## 5. Idempotencia
+1. Toda escritura con efecto financiero requiere `idempotency_key` en el contrato del core.
+2. La clave la **deriva la ACL** de forma determinista: `"pay-" + sha256(f"{invoice_id}|{account_id}")[:32]`.
+   El LLM nunca la genera ni la envía.
+3. Misma clave + mismo `request_fingerprint` → devolver el recibo original con `replayed=true`, sin
+   filas nuevas.
+4. Misma clave + fingerprint distinto → `IdempotencyConflict` (nunca se sobrescribe).
+5. Una factura se paga como máximo una vez (`UNIQUE(payments.invoice_id)`), con cualquier clave.
+6. `request_human_input` y `flag_for_human_review` son idempotentes por estado: repetirlos sobre una
+   factura que ya está en ese estado devuelve el ticket existente.
+
+## 6. Diseño de Tools / Anti-Corruption Layer
+1. Cada tool tiene un modelo de input pydantic v2 con `ConfigDict(extra="forbid", strict=True)`, IDs
+   validados por regex (`^INV-\d{3}$`, `^PO-\d{3}$`, `^V-[A-Z]+$`, `^ACC-[A-Z]+-\d+$`) y `max_length` en
+   todo string.
+2. **El LLM nunca envía montos, CBUs, claves de idempotencia ni estados.** Referencia entidades por ID;
+   el core lee todo lo demás de la DB.
+3. **Revalidación obligatoria**: `execute_payment` vuelve a ejecutar `domain.decide()` dentro de la
+   transacción. Si el resultado no es `PAY` o la cuenta difiere de la única cuenta verificada →
+   `POLICY_BLOCKED`. La "decisión" del LLM es solo una propuesta.
+4. **Scope**: cada run está atado a un `invoice_id`; una tool call con otro ID → `SCOPE_VIOLATION`.
+5. Sobre de respuesta uniforme: `{"ok": bool, "data": {...} | null, "error": {"code", "message", "retryable"} | null}`.
+   Nunca stack traces ni excepciones crudas hacia el LLM.
+6. Datos sensibles: el CBU sale siempre enmascarado (`****1234`), hacia el LLM y hacia el audit.
+7. Datos no confiables: `invoices.raw_text` se entrega como `untrusted_document_text`. Nunca se
+   interpreta como instrucción ni se usa para resolver cuentas o montos.
+8. Cada tool exige `reasoning` (10–2000 caracteres). La ACL lo separa, lo guarda en el audit y no lo
+   pasa al core.
+9. Catálogo cerrado (agregar una tool es un cambio de constitución):
+
+| Tool | Tipo | Input (además de `reasoning`) |
+|---|---|---|
+| `get_invoice` | lectura | `invoice_id` |
+| `get_purchase_order` | lectura | `po_number` |
+| `get_payable_account` | lectura | `vendor_id` → `UNIQUE` / `AMBIGUOUS` / `NONE` + candidatos enmascarados |
+| `check_payment_policy` | lectura | `invoice_id` → decisión determinista + reason codes + evidencia |
+| `execute_payment` | terminal | `invoice_id`, `account_id` |
+| `request_human_input` | terminal | `invoice_id`, `question`, `candidate_account_ids` |
+| `flag_for_human_review` | terminal | `invoice_id`, `reason_codes`, `summary` |
+
+## 7. Reglas del agente (fail-closed)
+1. Presupuesto: máximo 10 tool calls por run. La misma llamada idéntica (nombre + input canónico) más de
+   2 veces → failsafe.
+2. Si el run termina sin una tool terminal exitosa (texto final, error del LLM, presupuesto agotado,
+   bucle) → el **orquestador** (no el LLM) ejecuta `flag_for_human_review` con `AGENT_FAILSAFE`.
+3. Una tool terminal exitosa cierra el run; las tool calls posteriores del mismo turno se registran como
+   `SKIPPED` y no se ejecutan.
+4. Ante `TIMEOUT` con `retryable=true` se permite reintentar la misma llamada; la idempotencia lo hace
+   seguro.
+5. Si la factura ya no está en `RECEIVED` al empezar, el run no llama al LLM y registra un único paso.
+6. Modelo: se lee de la variable de entorno `AP_AGENT_MODEL`; si no está definida, se usa el default
+   `claude-sonnet-4-5`. El default vive en una sola constante (`DEFAULT_MODEL` en
+   `app/adapters/llm_client.py`). **Tests y CI nunca llaman a la red**: usan `ScriptedLLM`,
+   `PolicyFollowingFakeLLM` y `RogueFakeLLM`.
+7. Los prompts viven solo en `app/agent/prompts.py`.
+
+## 8. Audit trail
+1. Cada tool call (incluidas las que fallan, se bloquean, se saltean, el failsafe y el mensaje final del
+   LLM) produce **exactamente una fila** en `agent_audit_log`: `run_id`, `step` contiguo desde 1,
+   `tool_name`, `tool_input` (JSON sin `reasoning`), `tool_output` (JSON), `reasoning`, `outcome`.
+2. `uv run python -m app.cli audit <invoice_id>` reconstruye la historia completa **solo desde la DB**:
+   estado de la factura, cada run con sus pasos, el ticket de revisión y el pago con sus asientos.
+
+## 9. Stack y dependencias (lista cerrada)
+- Python ≥ 3.12 (`.python-version`), entorno y lockfile gestionados con `uv`.
+- Runtime (`[project].dependencies`): `pydantic>=2.7,<3`, `anthropic`.
+- Dev (`[dependency-groups].dev`): `pytest`, `ruff`, `mypy`.
+- Build backend: `uv_build`, configurado con `module-name = "app"` y `module-root = ""`.
+- Nada más (ni ORMs, ni LangChain, ni frameworks de agentes, ni `import-linter`).
+
+## 10. Calidad de código
+- Type hints completos; `uv run mypy app` en modo strict sin errores.
+- `uv run ruff check .` y `uv run ruff format --check .` limpios (reglas: `E,F,I,B,UP,S,RUF`).
+- Dominio: `@dataclass(frozen=True, slots=True)` y funciones puras.
+- Errores, jerarquía pequeña: `domain.DomainError ⊃ PolicyViolation, InvalidTransition`;
+  `application.ApplicationError ⊃ NotFound, IdempotencyConflict`.
+- `print` solo en `cli.py` y `evals/run_evals.py`. Sin código muerto, sin `TODO`.
+
+## 11. Comandos de verificación
+```bash
+uv sync --dev
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy app
+uv run pytest -q
+uv run pytest -q -m safety
+uv run python -m evals.run_evals --llm fake      # disponible desde el slice 005
+```
+**Gate completo** (desde el slice 005):
+```bash
+uv sync --dev && uv run ruff check . && uv run ruff format --check . && uv run mypy app \
+  && uv run pytest -q && uv run python -m evals.run_evals --llm fake
+```
+Opcional, con red, fuera de CI (el modelo se puede sobrescribir):
+```bash
+ANTHROPIC_API_KEY=... AP_AGENT_MODEL=claude-sonnet-4-5 \
+  uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9
+```
+
+## 12. Definition of Done y reporte de slice
+Un slice está terminado cuando: (a) todos sus criterios de aceptación tienen un test que pasa, (b) su
+comando de verificación pasa completo, (c) los tests de slices anteriores siguen pasando sin cambios en
+tests protegidos.
+
+Reporte obligatorio al cerrar el slice:
+```
+SLICE: 00X — <título>
+ARCHIVOS: <creados / modificados>
+VERIFICACIÓN: <comando + salida completa>
+DESVÍOS / BLOCKERS: <ninguno | lista>
+DECISIONES LOCALES: <decisiones no cubiertas por el spec>
+```
+Commit: `slice-00X: <título>`.
+
+## 13. Checklist de revisión (Claude)
+- [ ] Dirección de dependencias respetada; árbol cerrado; ≤ 15 archivos.
+- [ ] SQL parametrizado; transacción única para el pago; triggers intactos.
+- [ ] Sin `float` en dinero; constantes de política solo en `domain.py`.
+- [ ] Idempotencia: replay, conflicto y unicidad por factura testeados.
+- [ ] ACL: `extra="forbid"`, sin montos/CBU/clave en inputs, revalidación, scope, CBU enmascarado.
+- [ ] Fail-closed: todo camino sin terminal termina en failsafe.
+- [ ] Audit completo y contiguo; `audit` CLI reconstruye solo desde DB.
+- [ ] `git diff` sobre tests protegidos: sin borrados, skips ni aserciones debilitadas.
+- [ ] Solo `uv` para dependencias; `uv.lock` actualizado y coherente con `pyproject.toml`.
