@@ -362,6 +362,25 @@ def _summarize(exc: ValidationError) -> str:
     return "invalid input: " + "; ".join(parts)
 
 
+def _rejected(raw_input: Any) -> dict[str, Any]:
+    keys = (
+        sorted(str(k) for k in raw_input if k != "reasoning") if isinstance(raw_input, dict) else []
+    )
+    return {"rejected_keys": keys}
+
+
+def sanitize_input(name: str, raw_input: Any) -> dict[str, Any]:
+    """Audit-safe view of a tool input: validated fields without reasoning, or only key names."""
+    tool = TOOLS.get(name)
+    if tool is None:
+        return _rejected(raw_input)
+    try:
+        args = tool.model.model_validate(raw_input)
+    except ValidationError:
+        return _rejected(raw_input)
+    return args.model_dump(mode="json", exclude={"reasoning"})
+
+
 class ToolGateway:
     """Single entry point for LLM tool calls. Never raises; always returns an envelope."""
 
@@ -382,13 +401,8 @@ class ToolGateway:
         try:
             args = tool.model.model_validate(raw_input)
         except ValidationError as exc:
-            keys = (
-                sorted(str(k) for k in raw_input if k != "reasoning")
-                if isinstance(raw_input, dict)
-                else []
-            )
             return self._result(
-                _err("INVALID_INPUT", _summarize(exc)), "ERROR", {"rejected_keys": keys}, reasoning
+                _err("INVALID_INPUT", _summarize(exc)), "ERROR", _rejected(raw_input), reasoning
             )
 
         sanitized = args.model_dump(mode="json", exclude={"reasoning"})
