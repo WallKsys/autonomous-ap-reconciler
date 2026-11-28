@@ -19,7 +19,7 @@ en [`CLAUDE.md`](CLAUDE.md).
 |---|---|---|
 | 001 | Dominio puro + guardas de arquitectura | ✅ listo |
 | 002 | Persistencia SQLite + core transaccional idempotente | ✅ listo |
-| 003 | Contratos de tools / capa anticorrupción (pydantic) | ⏳ pendiente |
+| 003 | Contratos de tools / capa anticorrupción (pydantic) | ✅ listo |
 | 004 | Orquestador del agente + failsafe | ⏳ pendiente |
 | 005 | CLI, suite de evaluaciones, demo | ⏳ pendiente |
 

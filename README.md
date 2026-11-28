@@ -18,7 +18,7 @@ Built in vertical slices, specified in [`specs/`](specs/). The rules of the proj
 |---|---|---|
 | 001 | Pure domain + architecture guards | ✅ done |
 | 002 | SQLite persistence + idempotent transactional core | ✅ done |
-| 003 | Tool contracts / anti-corruption layer (pydantic) | ⏳ pending |
+| 003 | Tool contracts / anti-corruption layer (pydantic) | ✅ done |
 | 004 | Agent orchestrator + fail-safe | ⏳ pending |
 | 005 | CLI, eval suite, demo | ⏳ pending |
 
