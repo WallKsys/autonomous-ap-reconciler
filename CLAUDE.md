@@ -68,6 +68,9 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
   en el esquema SQL. El formateo a `1,234.56` ocurre solo en `cli.py`.
 - Única moneda soportada: `USD`. Cualquier otra → `ESCALATE / CURRENCY_NOT_SUPPORTED`.
 - Pago automático solo si `amount_cents <= 500_000` (5,000.00 USD).
+- Saldo (spec 009): todo pago sale de la cuenta operativa de su moneda. Pagable solo si
+  `amount_cents <= available_cents`; si no → `ESCALATE / INSUFFICIENT_FUNDS`. Sin cuenta en esa
+  moneda, el disponible es 0.
 - Tolerancia contra OC: pagable solo si `invoice_cents * 10_000 <= po_cents * 10_200` (+2%, aritmética
   entera, sin porcentajes en coma flotante). Facturar por debajo de la OC está permitido.
 - Las constantes viven solo en `domain.py`: `SUPPORTED_CURRENCY`, `AUTO_APPROVAL_LIMIT_CENTS`,
@@ -85,6 +88,9 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
 6. Los constraints de la DB son la última línea de defensa, no la única: la aplicación valida antes, y si
    igual salta un `IntegrityError` en una carrera, relee y responde de forma idempotente.
 7. Timestamps en UTC ISO-8601 vía `Clock` inyectado (determinismo en tests).
+8. El saldo nunca se guarda ni se actualiza. Se deriva como `operating_accounts.opening_balance_cents`
+   − Σ `ledger_entries` CASH CREDIT de esa moneda y se chequea dentro de la transacción del pago.
+   `operating_accounts` es inmutable (triggers).
 
 ## 5. Idempotencia
 1. Toda escritura con efecto financiero requiere `idempotency_key` en el contrato del core.
@@ -245,7 +251,7 @@ monedas, tools).
 | Slice | Tema | Enmienda que traerá |
 |---|---|---|
 | 008 | Ingesta de facturas PDF (B2B) | §4.5, §5.7, §6.10, §7.8 (incluidas en esta versión) |
-| 009 | Saldo multi-moneda y `INSUFFICIENT_FUNDS` | §3, §4 |
+| 009 | Saldo de la cuenta operativa y `INSUFFICIENT_FUNDS` | §3, §4.8 (incluidas en esta versión) |
 | 010 | Facturas de servicios de Argentina (ARS, empresas adheridas, vencimientos) | §3, §6 |
 | 011 | Servidor MCP `ap-mcp` (SDK oficial `mcp`) | §2, §9 |
 | 012 | Asistente conversacional (cliente MCP, budgets de chat) | §2, §6, §7 |
