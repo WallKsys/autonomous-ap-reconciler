@@ -165,6 +165,8 @@ cada tool call con su input, su output y el razonamiento del modelo, reconstruid
 - [`docs/evals/fake/`](docs/evals/fake/README.md): línea base offline, con cada intento inseguro del
   agente rogue y cómo lo bloqueó el core.
 - [`docs/evals/claude-code/`](docs/evals/claude-code/README.md): el modelo real sobre el plan local.
+- [`docs/evals/anthropic/`](docs/evals/anthropic/README.md): el modelo real por la API paga, con tool
+  use nativo (el adaptador de producción de punta a punta).
 
 ```bash
 uv run python -m evals.run_evals --llm claude-code --record docs/evals/claude-code   # refrescar un registro

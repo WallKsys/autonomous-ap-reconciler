@@ -160,6 +160,8 @@ with its input, output and the model's reasoning, rebuilt from that case's datab
 - [`docs/evals/fake/`](docs/evals/fake/README.md): offline baseline, including every unsafe attempt
   of the rogue agent and how the core blocked it.
 - [`docs/evals/claude-code/`](docs/evals/claude-code/README.md): the real model on the local plan.
+- [`docs/evals/anthropic/`](docs/evals/anthropic/README.md): the real model through the paid API, with
+  native tool use (the production adapter end to end).
 
 ```bash
 uv run python -m evals.run_evals --llm claude-code --record docs/evals/claude-code   # refresh a record
