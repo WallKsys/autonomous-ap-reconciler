@@ -25,7 +25,6 @@ from app.domain import (
     PurchaseOrder,
     ReasonCode,
     VendorAccount,
-    normalize_party_name,
 )
 
 
@@ -112,8 +111,6 @@ def _audit(row: sqlite3.Row) -> AuditEntry:
 
 def _intake(row: sqlite3.Row) -> DocumentIntake:
     raw = json.loads(row["reason_codes"]) if row["reason_codes"] else []
-    if isinstance(raw, dict) and "reasons" in raw:
-        raw = raw["reasons"]
     reason_codes = tuple(ReasonCode(code) for code in raw)
     extraction = json.loads(row["extraction"]) if row["extraction"] else None
     return DocumentIntake(
@@ -319,14 +316,26 @@ class SqliteRepository:
         ).fetchall()
         return [_account(r) for r in rows]
 
-    def get_intake_by_hash(self, sha256: str) -> DocumentIntake | None:
+    def get_final_intake_by_hash(self, sha256: str) -> DocumentIntake | None:
         row = self._conn.execute(
             "SELECT intake_id, sha256, filename, size_bytes, backend, outcome, "
             "reason_codes, extraction, invoice_id, tokens, created_at "
-            "FROM document_intake WHERE sha256 = ?",
+            "FROM document_intake WHERE sha256 = ? "
+            "AND NOT (outcome = 'REJECTED' AND reason_codes = '[\"EXTRACTION_FAILED\"]')",
             (sha256,),
         ).fetchone()
         return _intake(row) if row else None
+
+    def list_failed_attempts(self, sha256: str) -> list[DocumentIntake]:
+        rows = self._conn.execute(
+            "SELECT intake_id, sha256, filename, size_bytes, backend, outcome, "
+            "reason_codes, extraction, invoice_id, tokens, created_at "
+            "FROM document_intake WHERE sha256 = ? "
+            "AND outcome = 'REJECTED' AND reason_codes = '[\"EXTRACTION_FAILED\"]' "
+            "ORDER BY created_at, intake_id",
+            (sha256,),
+        ).fetchall()
+        return [_intake(r) for r in rows]
 
     def get_intake_by_invoice(self, invoice_id: str) -> DocumentIntake | None:
         row = self._conn.execute(
@@ -360,13 +369,11 @@ class SqliteRepository:
         except sqlite3.IntegrityError as exc:
             raise DuplicateRecord(f"document_intake write rejected by constraint: {exc}") from exc
 
-    def find_vendor_by_name(self, name: str) -> str | None:
-        norm = normalize_party_name(name)
-        rows = self._conn.execute("SELECT vendor_id, legal_name FROM vendors").fetchall()
-        for r in rows:
-            if normalize_party_name(r["legal_name"]) == norm:
-                return str(r["vendor_id"])
-        return None
+    def list_vendors(self) -> list[tuple[str, str]]:
+        rows = self._conn.execute(
+            "SELECT vendor_id, legal_name FROM vendors ORDER BY vendor_id"
+        ).fetchall()
+        return [(str(r["vendor_id"]), str(r["legal_name"])) for r in rows]
 
     def has_vendor_invoice(self, vendor_id: str, vendor_invoice_number: str) -> bool:
         row = self._conn.execute(

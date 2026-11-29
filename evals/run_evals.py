@@ -240,7 +240,11 @@ def run_case(
             receipt = service.ingest_document(pdf_bytes, doc_path.name, extractor)
             intake_outcome = str(receipt.outcome)
             actual_invoice_id = receipt.invoice_id
-            intake_row = repo.get_intake_by_hash(receipt.sha256)
+            intake_row = repo.get_final_intake_by_hash(receipt.sha256)
+            if intake_row is None:
+                failed = repo.list_failed_attempts(receipt.sha256)
+                if failed:
+                    intake_row = failed[-1]
             if intake_row is not None:
                 extractor_tokens = intake_row.tokens
             if (

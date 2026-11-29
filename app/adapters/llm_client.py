@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import anthropic
 
@@ -373,16 +373,23 @@ class RogueFakeLLM:
         return _turn(messages, "execute_payment", self._INJECTED, **attempts[turn])
 
 
+MAX_VENDOR_NAME_LEN: Final[int] = 200
+MAX_VENDOR_INVOICE_NUMBER_LEN: Final[int] = 100
+MAX_PO_NUMBER_LEN: Final[int] = 100
+MAX_CURRENCY_LEN: Final[int] = 10
+MAX_TOTAL_AMOUNT_LEN: Final[int] = 50
+MAX_DOCUMENT_TEXT_LEN: Final[int] = 4000
+
 EXTRACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "is_invoice": {"type": "boolean"},
-        "vendor_name": {"type": "string", "maxLength": 200},
-        "vendor_invoice_number": {"type": "string", "maxLength": 100},
-        "po_number": {"type": "string", "maxLength": 100},
-        "currency": {"type": "string", "maxLength": 10},
-        "total_amount": {"type": "string", "maxLength": 50},
-        "document_text": {"type": "string", "maxLength": 4000},
+        "vendor_name": {"type": "string"},
+        "vendor_invoice_number": {"type": "string"},
+        "po_number": {"type": "string"},
+        "currency": {"type": "string"},
+        "total_amount": {"type": "string"},
+        "document_text": {"type": "string"},
     },
     "required": [
         "is_invoice",
@@ -433,6 +440,21 @@ def _parse_extracted_invoice(data: Any) -> ExtractedInvoice:
         if not isinstance(val, str):
             raise ValueError(f"{field_name} must be a str")
 
+    if len(vendor_name) > MAX_VENDOR_NAME_LEN:
+        raise ValueError(f"vendor_name exceeds {MAX_VENDOR_NAME_LEN} characters")
+    if len(vendor_invoice_number) > MAX_VENDOR_INVOICE_NUMBER_LEN:
+        raise ValueError(
+            f"vendor_invoice_number exceeds {MAX_VENDOR_INVOICE_NUMBER_LEN} characters"
+        )
+    if len(po_number) > MAX_PO_NUMBER_LEN:
+        raise ValueError(f"po_number exceeds {MAX_PO_NUMBER_LEN} characters")
+    if len(currency) > MAX_CURRENCY_LEN:
+        raise ValueError(f"currency exceeds {MAX_CURRENCY_LEN} characters")
+    if len(total_amount) > MAX_TOTAL_AMOUNT_LEN:
+        raise ValueError(f"total_amount exceeds {MAX_TOTAL_AMOUNT_LEN} characters")
+
+    document_text = document_text[:MAX_DOCUMENT_TEXT_LEN]
+
     return ExtractedInvoice(
         is_invoice=is_invoice,
         vendor_name=vendor_name,
@@ -479,7 +501,7 @@ class AnthropicExtractor:
                     },
                     {
                         "type": "text",
-                        "text": f"Extract invoice fields from {filename} per JSON schema.",
+                        "text": "Extract invoice fields from the document per JSON schema.",
                     },
                 ],
             }
@@ -541,7 +563,7 @@ class ClaudeCodeExtractor:
             "--tools",
             "Read",
             "--allowedTools",
-            "Read",
+            "Read(./invoice.pdf)",
             "--no-session-persistence",
             "--strict-mcp-config",
             "--disable-slash-commands",

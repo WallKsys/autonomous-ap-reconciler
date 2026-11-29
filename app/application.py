@@ -25,6 +25,7 @@ from app.domain import (
     assess_intake,
     decide,
     mask_account_numbers,
+    normalize_party_name,
     resolve_payable_account,
     transition,
 )
@@ -165,6 +166,7 @@ class AuditTrail:
 
 
 MAX_DOCUMENT_BYTES: Final[int] = 5_000_000
+MAX_EXTRACTION_ATTEMPTS: Final[int] = 3
 
 
 class Clock(Protocol):
@@ -199,10 +201,11 @@ class Repository(Protocol):
     def list_audit(self, invoice_id: str) -> list[AuditEntry]: ...
     def list_payments(self, invoice_id: str) -> list[Payment]: ...
     def list_ledger(self, payment_id: str) -> list[LedgerEntry]: ...
-    def get_intake_by_hash(self, sha256: str) -> DocumentIntake | None: ...
+    def get_final_intake_by_hash(self, sha256: str) -> DocumentIntake | None: ...
+    def list_failed_attempts(self, sha256: str) -> list[DocumentIntake]: ...
     def get_intake_by_invoice(self, invoice_id: str) -> DocumentIntake | None: ...
     def insert_document_intake(self, intake: DocumentIntake) -> None: ...
-    def find_vendor_by_name(self, name: str) -> str | None: ...
+    def list_vendors(self) -> list[tuple[str, str]]: ...
     def has_vendor_invoice(self, vendor_id: str, vendor_invoice_number: str) -> bool: ...
     def has_invoice_for_po(self, po_number: str) -> bool: ...
     def next_invoice_id(self) -> str: ...
@@ -228,6 +231,17 @@ def _receipt(payment: Payment, *, replayed: bool) -> PaymentReceipt:
         amount_cents=payment.amount_cents,
         currency=payment.currency,
         idempotency_key=payment.idempotency_key,
+        replayed=replayed,
+    )
+
+
+def _intake_receipt(intake: DocumentIntake, *, replayed: bool) -> IntakeReceipt:
+    return IntakeReceipt(
+        intake_id=intake.intake_id,
+        sha256=intake.sha256,
+        outcome=intake.outcome,
+        reasons=intake.reason_codes,
+        invoice_id=intake.invoice_id,
         replayed=replayed,
     )
 
@@ -457,16 +471,13 @@ class APService:
         file_hash = hashlib.sha256(pdf).hexdigest()
         now = self._now()
 
-        existing = self._repo.get_intake_by_hash(file_hash)
-        if existing is not None:
-            return IntakeReceipt(
-                intake_id=existing.intake_id,
-                sha256=existing.sha256,
-                outcome=existing.outcome,
-                reasons=existing.reason_codes,
-                invoice_id=existing.invoice_id,
-                replayed=True,
-            )
+        final_intake = self._repo.get_final_intake_by_hash(file_hash)
+        if final_intake is not None:
+            return _intake_receipt(final_intake, replayed=True)
+
+        failed_attempts = self._repo.list_failed_attempts(file_hash)
+        if len(failed_attempts) >= MAX_EXTRACTION_ATTEMPTS:
+            return _intake_receipt(failed_attempts[-1], replayed=True)
 
         if len(pdf) > MAX_DOCUMENT_BYTES or not pdf.startswith(b"%PDF-"):
             intake_id = "INT-" + file_hash[:16]
@@ -484,38 +495,24 @@ class APService:
                 tokens=0,
                 created_at=now,
             )
-            with self._repo.transaction():
-                try:
+            try:
+                with self._repo.transaction():
                     self._repo.insert_document_intake(intake)
-                except DuplicateRecord:
-                    replay = self._repo.get_intake_by_hash(file_hash)
-                    if replay is not None:
-                        return IntakeReceipt(
-                            intake_id=replay.intake_id,
-                            sha256=replay.sha256,
-                            outcome=replay.outcome,
-                            reasons=replay.reason_codes,
-                            invoice_id=replay.invoice_id,
-                            replayed=True,
-                        )
-                    raise
-            return IntakeReceipt(
-                intake_id=intake_id,
-                sha256=file_hash,
-                outcome=IntakeOutcome.REJECTED,
-                reasons=reasons,
-                invoice_id=None,
-                replayed=False,
-            )
+            except DuplicateRecord:
+                replay = self._repo.get_final_intake_by_hash(file_hash)
+                if replay is not None:
+                    return _intake_receipt(replay, replayed=True)
+                raise
+            return _intake_receipt(intake, replayed=False)
 
         backend = getattr(extractor, "backend", "extractor")
-        extraction_obj: Extraction | None = None
         try:
             extraction_obj = extractor.extract(pdf, filename)
             backend = extraction_obj.backend
             tokens = extraction_obj.tokens
         except Exception:
-            intake_id = "INT-" + file_hash[:16]
+            attempt_num = len(failed_attempts) + 1
+            intake_id = f"INT-{file_hash[:16]}-F{attempt_num}"
             reasons = (ReasonCode.EXTRACTION_FAILED,)
             intake = DocumentIntake(
                 intake_id=intake_id,
@@ -531,28 +528,8 @@ class APService:
                 created_at=now,
             )
             with self._repo.transaction():
-                try:
-                    self._repo.insert_document_intake(intake)
-                except DuplicateRecord:
-                    replay = self._repo.get_intake_by_hash(file_hash)
-                    if replay is not None:
-                        return IntakeReceipt(
-                            intake_id=replay.intake_id,
-                            sha256=replay.sha256,
-                            outcome=replay.outcome,
-                            reasons=replay.reason_codes,
-                            invoice_id=replay.invoice_id,
-                            replayed=True,
-                        )
-                    raise
-            return IntakeReceipt(
-                intake_id=intake_id,
-                sha256=file_hash,
-                outcome=IntakeOutcome.REJECTED,
-                reasons=reasons,
-                invoice_id=None,
-                replayed=False,
-            )
+                self._repo.insert_document_intake(intake)
+            return _intake_receipt(intake, replayed=False)
 
         extracted = extraction_obj.invoice
         raw_text_masked = mask_account_numbers(extracted.document_text)[:4000]
@@ -563,143 +540,155 @@ class APService:
             "po_number": extracted.po_number,
             "currency": extracted.currency,
             "total_amount": extracted.total_amount,
-            "document_text": mask_account_numbers(extracted.document_text),
+            "document_text": raw_text_masked,
         }
 
-        with self._repo.transaction():
-            recheck = self._repo.get_intake_by_hash(file_hash)
-            if recheck is not None:
-                return IntakeReceipt(
-                    intake_id=recheck.intake_id,
-                    sha256=recheck.sha256,
-                    outcome=recheck.outcome,
-                    reasons=recheck.reason_codes,
-                    invoice_id=recheck.invoice_id,
-                    replayed=True,
+        try:
+            with self._repo.transaction():
+                return self._ingest_document_tx(
+                    file_hash=file_hash,
+                    filename=filename,
+                    pdf_bytes_len=len(pdf),
+                    backend=backend,
+                    tokens=tokens,
+                    extracted=extracted,
+                    raw_text_masked=raw_text_masked,
+                    extraction_dict=extraction_dict,
+                    now=now,
                 )
+        except DuplicateRecord:
+            replay = self._repo.get_final_intake_by_hash(file_hash)
+            if replay is not None:
+                return _intake_receipt(replay, replayed=True)
+            raise
 
-            vendor_id = self._repo.find_vendor_by_name(extracted.vendor_name)
+    def _ingest_document_tx(
+        self,
+        *,
+        file_hash: str,
+        filename: str,
+        pdf_bytes_len: int,
+        backend: str,
+        tokens: int,
+        extracted: ExtractedInvoice,
+        raw_text_masked: str,
+        extraction_dict: dict[str, Any],
+        now: str,
+    ) -> IntakeReceipt:
+        recheck = self._repo.get_final_intake_by_hash(file_hash)
+        if recheck is not None:
+            return _intake_receipt(recheck, replayed=True)
 
-            po_number = extracted.po_number.strip() if extracted.po_number else ""
-            is_valid_po_format = (
-                po_number.startswith("PO-") and len(po_number) == 6 and po_number[3:].isdigit()
+        norm_vendor = normalize_party_name(extracted.vendor_name)
+        vendor_id = next(
+            (
+                vid
+                for vid, name in self._repo.list_vendors()
+                if normalize_party_name(name) == norm_vendor
+            ),
+            None,
+        )
+
+        po_number = extracted.po_number.strip() if extracted.po_number else ""
+        is_valid_po_format = (
+            po_number.startswith("PO-") and len(po_number) == 6 and po_number[3:].isdigit()
+        )
+        po: PurchaseOrder | None = None
+        po_already_invoiced = False
+        if is_valid_po_format:
+            po = self._repo.get_purchase_order(po_number)
+            if po is not None:
+                po_already_invoiced = self._repo.has_invoice_for_po(po_number)
+
+        is_duplicate_vendor_invoice = False
+        if (
+            vendor_id is not None
+            and extracted.vendor_invoice_number
+            and self._repo.has_vendor_invoice(vendor_id, extracted.vendor_invoice_number)
+        ):
+            is_duplicate_vendor_invoice = True
+
+        intake_id = "INT-" + file_hash[:16]
+
+        reasons: tuple[ReasonCode, ...]
+        if is_duplicate_vendor_invoice:
+            outcome = IntakeOutcome.REJECTED
+            reasons = (ReasonCode.DUPLICATE_VENDOR_INVOICE,)
+            invoice_id = None
+        else:
+            assessment = assess_intake(
+                extraction=extracted,
+                vendor_id=vendor_id,
+                po=po,
+                po_already_invoiced=po_already_invoiced,
             )
-            po: PurchaseOrder | None = None
-            po_already_invoiced = False
-            if is_valid_po_format:
-                po = self._repo.get_purchase_order(po_number)
-                if po is not None:
-                    po_already_invoiced = self._repo.has_invoice_for_po(po_number)
+            outcome = assessment.outcome
+            reasons = assessment.reasons
 
-            is_duplicate_vendor_invoice = False
-            if (
-                vendor_id is not None
-                and extracted.vendor_invoice_number
-                and self._repo.has_vendor_invoice(vendor_id, extracted.vendor_invoice_number)
-            ):
-                is_duplicate_vendor_invoice = True
-
-            intake_id = "INT-" + file_hash[:16]
-
-            if is_duplicate_vendor_invoice:
-                outcome = IntakeOutcome.REJECTED
-                reasons = (ReasonCode.DUPLICATE_VENDOR_INVOICE,)
+            if outcome is IntakeOutcome.REJECTED:
                 invoice_id = None
-            else:
-                assessment = assess_intake(
-                    extraction=extracted,
-                    vendor_id=vendor_id,
-                    po=po,
-                    po_already_invoiced=po_already_invoiced,
+            elif outcome is IntakeOutcome.ACCEPTED:
+                invoice_id = self._repo.next_invoice_id()
+                if assessment.amount is None or assessment.vendor_id is None:
+                    raise ApplicationError("Internal error: accepted assessment missing fields")
+                inv = Invoice(
+                    invoice_id=invoice_id,
+                    vendor_id=assessment.vendor_id,
+                    po_number=assessment.po_number,
+                    amount=assessment.amount,
+                    status=InvoiceStatus.RECEIVED,
+                    raw_text=raw_text_masked,
                 )
-                outcome = assessment.outcome
-                reasons = assessment.reasons
+                self._repo.insert_invoice(
+                    invoice=inv,
+                    vendor_invoice_number=extracted.vendor_invoice_number or None,
+                    review_reason=None,
+                    review_payload=None,
+                    updated_at=now,
+                )
+            elif outcome is IntakeOutcome.ACCEPTED_FOR_REVIEW:
+                invoice_id = self._repo.next_invoice_id()
+                if assessment.amount is None or assessment.vendor_id is None:
+                    raise ApplicationError("Internal error: accepted assessment missing fields")
+                inv = Invoice(
+                    invoice_id=invoice_id,
+                    vendor_id=assessment.vendor_id,
+                    po_number=assessment.po_number,
+                    amount=assessment.amount,
+                    status=InvoiceStatus.IN_REVIEW,
+                    raw_text=raw_text_masked,
+                )
+                review_payload = {
+                    "reasons": [str(r) for r in reasons],
+                    "po_number": assessment.po_number,
+                    "vendor_id": assessment.vendor_id,
+                    "invoice_amount_cents": assessment.amount.cents,
+                    "po_amount_cents": po.amount.cents if po is not None else None,
+                    "auto_approval_limit_cents": AUTO_APPROVAL_LIMIT_CENTS,
+                }
+                self._repo.insert_invoice(
+                    invoice=inv,
+                    vendor_invoice_number=extracted.vendor_invoice_number or None,
+                    review_reason=",".join(str(r) for r in reasons),
+                    review_payload=review_payload,
+                    updated_at=now,
+                )
 
-                if outcome is IntakeOutcome.REJECTED:
-                    invoice_id = None
-                elif outcome is IntakeOutcome.ACCEPTED:
-                    invoice_id = self._repo.next_invoice_id()
-                    if assessment.amount is None or assessment.vendor_id is None:
-                        raise ApplicationError("Internal error: accepted assessment missing fields")
-                    inv = Invoice(
-                        invoice_id=invoice_id,
-                        vendor_id=assessment.vendor_id,
-                        po_number=assessment.po_number,
-                        amount=assessment.amount,
-                        status=InvoiceStatus.RECEIVED,
-                        raw_text=raw_text_masked,
-                    )
-                    self._repo.insert_invoice(
-                        invoice=inv,
-                        vendor_invoice_number=extracted.vendor_invoice_number or None,
-                        review_reason=None,
-                        review_payload=None,
-                        updated_at=now,
-                    )
-                elif outcome is IntakeOutcome.ACCEPTED_FOR_REVIEW:
-                    invoice_id = self._repo.next_invoice_id()
-                    if assessment.amount is None or assessment.vendor_id is None:
-                        raise ApplicationError("Internal error: accepted assessment missing fields")
-                    inv = Invoice(
-                        invoice_id=invoice_id,
-                        vendor_id=assessment.vendor_id,
-                        po_number=assessment.po_number,
-                        amount=assessment.amount,
-                        status=InvoiceStatus.IN_REVIEW,
-                        raw_text=raw_text_masked,
-                    )
-                    review_payload = {
-                        "reasons": [str(r) for r in reasons],
-                        "po_number": assessment.po_number,
-                        "vendor_id": assessment.vendor_id,
-                        "invoice_amount_cents": assessment.amount.cents,
-                        "po_amount_cents": po.amount.cents if po is not None else None,
-                        "auto_approval_limit_cents": AUTO_APPROVAL_LIMIT_CENTS,
-                    }
-                    self._repo.insert_invoice(
-                        invoice=inv,
-                        vendor_invoice_number=extracted.vendor_invoice_number or None,
-                        review_reason=",".join(str(r) for r in reasons),
-                        review_payload=review_payload,
-                        updated_at=now,
-                    )
-
-            intake = DocumentIntake(
-                intake_id=intake_id,
-                sha256=file_hash,
-                filename=filename,
-                size_bytes=len(pdf),
-                backend=backend,
-                outcome=outcome,
-                reason_codes=reasons,
-                extraction=extraction_dict,
-                invoice_id=invoice_id,
-                tokens=tokens,
-                created_at=now,
-            )
-            try:
-                self._repo.insert_document_intake(intake)
-            except DuplicateRecord:
-                replay = self._repo.get_intake_by_hash(file_hash)
-                if replay is not None:
-                    return IntakeReceipt(
-                        intake_id=replay.intake_id,
-                        sha256=replay.sha256,
-                        outcome=replay.outcome,
-                        reasons=replay.reason_codes,
-                        invoice_id=replay.invoice_id,
-                        replayed=True,
-                    )
-                raise
-
-        return IntakeReceipt(
+        intake = DocumentIntake(
             intake_id=intake_id,
             sha256=file_hash,
+            filename=filename,
+            size_bytes=pdf_bytes_len,
+            backend=backend,
             outcome=outcome,
-            reasons=reasons,
+            reason_codes=reasons,
+            extraction=extraction_dict,
             invoice_id=invoice_id,
-            replayed=False,
+            tokens=tokens,
+            created_at=now,
         )
+        self._repo.insert_document_intake(intake)
+        return _intake_receipt(intake, replayed=False)
 
 
 def _evidence(invoice: Invoice, po: PurchaseOrder | None, decision: Decision) -> dict[str, Any]:

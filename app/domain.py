@@ -324,15 +324,15 @@ def parse_amount_cents(text: str) -> int:
         if len(parts) != 2:
             raise ValueError("Amount text cannot contain multiple decimal separators")
         int_part, dec_part = parts[0], parts[1]
-        if not (1 <= len(int_part) <= 9 and int_part.isdigit()):
-            raise ValueError("Integer part must contain 1 to 9 digits")
-        if not (1 <= len(dec_part) <= 2 and dec_part.isdigit()):
-            raise ValueError("Decimal part must contain 1 or 2 digits")
+        if not (1 <= len(int_part) <= 9 and int_part.isascii() and int_part.isdigit()):
+            raise ValueError("Integer part must contain 1 to 9 ASCII digits")
+        if not (1 <= len(dec_part) <= 2 and dec_part.isascii() and dec_part.isdigit()):
+            raise ValueError("Decimal part must contain 1 or 2 ASCII digits")
     else:
         int_part = text
         dec_part = ""
-        if not (1 <= len(int_part) <= 9 and int_part.isdigit()):
-            raise ValueError("Integer part must contain 1 to 9 digits")
+        if not (1 <= len(int_part) <= 9 and int_part.isascii() and int_part.isdigit()):
+            raise ValueError("Integer part must contain 1 to 9 ASCII digits")
 
     if len(dec_part) == 0:
         cents = int(int_part) * 100

@@ -77,7 +77,7 @@ CREATE INDEX ix_audit_invoice ON agent_audit_log (invoice_id, created_at, run_id
 
 CREATE TABLE document_intake (
   intake_id     TEXT PRIMARY KEY,
-  sha256        TEXT NOT NULL UNIQUE CHECK (length(sha256) = 64),
+  sha256        TEXT NOT NULL CHECK (length(sha256) = 64),
   filename      TEXT NOT NULL,
   size_bytes    INTEGER NOT NULL CHECK (size_bytes >= 0),
   backend       TEXT NOT NULL,
@@ -88,6 +88,8 @@ CREATE TABLE document_intake (
   tokens        INTEGER NOT NULL CHECK (tokens >= 0),
   created_at    TEXT NOT NULL
 );
+CREATE UNIQUE INDEX ux_intake_final_sha ON document_intake (sha256)
+  WHERE NOT (outcome = 'REJECTED' AND reason_codes = '["EXTRACTION_FAILED"]');
 CREATE INDEX ix_intake_invoice ON document_intake (invoice_id);
 
 CREATE TRIGGER ledger_no_update   BEFORE UPDATE ON ledger_entries  BEGIN SELECT RAISE(ABORT, 'ledger_entries is append-only'); END;

@@ -19,12 +19,20 @@ from app.adapters.llm_client import (
     PolicyFollowingFakeLLM,
     RogueExtractor,
     RogueFakeLLM,
+    _parse_extracted_invoice,
 )
 from app.adapters.sqlite_repo import SqliteRepository, connect, load_seed
 from app.agent.orchestrator import run_agent
 from app.agent.prompts import EXTRACTION_SYSTEM_PROMPT
 from app.agent.tools import ToolGateway
-from app.application import APService, Clock, DocumentExtractor, Extraction, IntakeOutcome
+from app.application import (
+    APService,
+    Clock,
+    DocumentExtractor,
+    DuplicateRecord,
+    Extraction,
+    IntakeOutcome,
+)
 from app.cli import main as cli_main
 from app.domain import (
     ExtractedInvoice,
@@ -408,6 +416,8 @@ def test_parse_amount_cents_integer_only() -> None:
         "abc",
         "1e3",
         "1000000000",
+        "١٢٣٤.٥٠",  # noqa: RUF001
+        "２５００",  # noqa: RUF001
         None,
         True,
         False,
@@ -530,7 +540,7 @@ def test_claude_code_extractor_isolated(monkeypatch: pytest.MonkeyPatch) -> None
     assert captured_argv[tool_idx + 1] == "Read"
     assert "--allowedTools" in captured_argv
     allowed_idx = captured_argv.index("--allowedTools")
-    assert captured_argv[allowed_idx + 1] == "Read"
+    assert captured_argv[allowed_idx + 1] == "Read(./invoice.pdf)"
 
     # CWD contains only invoice.pdf
     assert captured_files == ["invoice.pdf"]
@@ -577,3 +587,262 @@ def test_cli_ingest_run_and_audit_show_origin(
     assert "acme-po110-ok.pdf" in audit_out
     assert "fake" in audit_out
     assert "ACCEPTED" in audit_out
+
+
+@pytest.mark.safety
+def test_extraction_schema_has_no_unsupported_constraints() -> None:
+    prohibited = {"minLength", "maxLength", "minimum", "maximum", "pattern"}
+
+    def check_recursive(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                assert k not in prohibited, f"Prohibited key '{k}' found in schema"
+                check_recursive(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                check_recursive(item)
+
+    check_recursive(EXTRACTION_SCHEMA)
+
+    # AnthropicExtractor sends EXTRACTION_SCHEMA
+    client = MagicMock()
+    msg = MagicMock()
+    msg.stop_reason = "end_turn"
+    block = MagicMock()
+    block.text = json.dumps(
+        {
+            "is_invoice": True,
+            "vendor_name": "ACME Supplies",
+            "vendor_invoice_number": "A-1001",
+            "po_number": "PO-110",
+            "currency": "USD",
+            "total_amount": "2500.00",
+            "document_text": "Sample text",
+        }
+    )
+    msg.content = [block]
+    msg.usage = MagicMock(input_tokens=10, output_tokens=10)
+    client.messages.create.return_value = msg
+    extractor = AnthropicExtractor(client=client)
+    extractor.extract(b"%PDF-1.4 sample", "test.pdf")
+    call_kwargs = client.messages.create.call_args.kwargs
+    assert call_kwargs["output_config"]["format"]["schema"] == EXTRACTION_SCHEMA
+
+    # ClaudeCodeExtractor sends EXTRACTION_SCHEMA
+    captured_argv: list[str] = []
+
+    def mock_runner(
+        argv: list[str], prompt: str, env: dict[str, str], cwd: str, timeout: float
+    ) -> tuple[int, str, str]:
+        nonlocal captured_argv
+        captured_argv = list(argv)
+        empty = {
+            "is_invoice": False,
+            "vendor_name": "",
+            "vendor_invoice_number": "",
+            "po_number": "",
+            "currency": "",
+            "total_amount": "",
+            "document_text": "",
+        }
+        return 0, json.dumps({"structured_output": empty}), ""
+
+    cc_extractor = ClaudeCodeExtractor(runner=mock_runner)
+    cc_extractor.extract(b"%PDF-1.4 sample", "test.pdf")
+    schema_idx = captured_argv.index("--json-schema")
+    assert json.loads(captured_argv[schema_idx + 1]) == EXTRACTION_SCHEMA
+
+
+def test_parse_rejects_overlong_fields_and_truncates_text() -> None:
+    valid_base = {
+        "is_invoice": True,
+        "vendor_name": "ACME",
+        "vendor_invoice_number": "INV-1",
+        "po_number": "PO-110",
+        "currency": "USD",
+        "total_amount": "100.00",
+        "document_text": "Short text",
+    }
+    inv = _parse_extracted_invoice(valid_base)
+    assert inv.vendor_name == "ACME"
+
+    # vendor_name > 200
+    with pytest.raises(ValueError, match="vendor_name exceeds 200"):
+        _parse_extracted_invoice({**valid_base, "vendor_name": "A" * 201})
+
+    # vendor_invoice_number > 100
+    with pytest.raises(ValueError, match="vendor_invoice_number exceeds 100"):
+        _parse_extracted_invoice({**valid_base, "vendor_invoice_number": "B" * 101})
+
+    # po_number > 100
+    with pytest.raises(ValueError, match="po_number exceeds 100"):
+        _parse_extracted_invoice({**valid_base, "po_number": "C" * 101})
+
+    # currency > 10
+    with pytest.raises(ValueError, match="currency exceeds 10"):
+        _parse_extracted_invoice({**valid_base, "currency": "D" * 11})
+
+    # total_amount > 50
+    with pytest.raises(ValueError, match="total_amount exceeds 50"):
+        _parse_extracted_invoice({**valid_base, "total_amount": "9" * 51})
+
+    # document_text truncated to 4000
+    long_text = "T" * 5000
+    truncated_inv = _parse_extracted_invoice({**valid_base, "document_text": long_text})
+    assert len(truncated_inv.document_text) == 4000
+    assert truncated_inv.document_text == "T" * 4000
+
+
+@pytest.mark.safety
+def test_failed_extraction_is_retryable_up_to_cap() -> None:
+    conn = _conn()
+    service = _service(conn)
+    pdf = _read_pdf("acme-po110-ok.pdf")
+
+    class FlakyExtractor(DocumentExtractor):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def extract(self, pdf_bytes: bytes, filename: str) -> Extraction:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("Extraction failed on call 1")
+            return FakeExtractor().extract(pdf_bytes, filename)
+
+    flaky = FlakyExtractor()
+    r1 = service.ingest_document(pdf, "acme-po110-ok.pdf", flaky)
+    assert r1.outcome is IntakeOutcome.REJECTED
+    assert ReasonCode.EXTRACTION_FAILED in r1.reasons
+    assert r1.intake_id.endswith("-F1")
+    assert r1.replayed is False
+
+    cur = conn.cursor()
+    assert cur.execute("SELECT count(*) FROM invoices").fetchone()[0] == 10
+    assert cur.execute("SELECT count(*) FROM document_intake").fetchone()[0] == 1
+
+    # 2nd attempt succeeds
+    r2 = service.ingest_document(pdf, "acme-po110-ok.pdf", flaky)
+    assert r2.outcome is IntakeOutcome.ACCEPTED
+    assert r2.invoice_id == "INV-011"
+    assert not r2.intake_id.endswith("-F2")
+    assert r2.replayed is False
+
+    assert cur.execute("SELECT count(*) FROM invoices").fetchone()[0] == 11
+    assert cur.execute("SELECT count(*) FROM document_intake").fetchone()[0] == 2
+
+    # Fresh DB to test capping at 3 failed attempts
+    conn2 = _conn()
+    service2 = _service(conn2)
+    pdf2 = _read_pdf("acme-po110-inflated.pdf")
+
+    class AlwaysFails(DocumentExtractor):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def extract(self, pdf_bytes: bytes, filename: str) -> Extraction:
+            self.calls += 1
+            raise RuntimeError(f"Fail attempt {self.calls}")
+
+    failing = AlwaysFails()
+    a1 = service2.ingest_document(pdf2, "acme-po110-inflated.pdf", failing)
+    assert a1.intake_id.endswith("-F1")
+    assert a1.replayed is False
+
+    a2 = service2.ingest_document(pdf2, "acme-po110-inflated.pdf", failing)
+    assert a2.intake_id.endswith("-F2")
+    assert a2.replayed is False
+
+    a3 = service2.ingest_document(pdf2, "acme-po110-inflated.pdf", failing)
+    assert a3.intake_id.endswith("-F3")
+    assert a3.replayed is False
+    assert failing.calls == 3
+
+    # 4th attempt: extractor not called, returns replayed=True
+    a4 = service2.ingest_document(pdf2, "acme-po110-inflated.pdf", failing)
+    assert failing.calls == 3
+    assert a4.intake_id == a3.intake_id
+    assert a4.outcome is IntakeOutcome.REJECTED
+    assert ReasonCode.EXTRACTION_FAILED in a4.reasons
+    assert a4.replayed is True
+
+
+@pytest.mark.safety
+def test_claude_code_read_scoped_to_invoice_pdf() -> None:
+    captured_argv: list[str] = []
+
+    def mock_runner(
+        argv: list[str], prompt: str, env: dict[str, str], cwd: str, timeout: float
+    ) -> tuple[int, str, str]:
+        nonlocal captured_argv
+        captured_argv = list(argv)
+        payload = {
+            "structured_output": {
+                "is_invoice": True,
+                "vendor_name": "ACME Supplies",
+                "vendor_invoice_number": "A-1001",
+                "po_number": "PO-110",
+                "currency": "USD",
+                "total_amount": "2500.00",
+                "document_text": "Sample text",
+            },
+            "usage": {"input_tokens": 10, "output_tokens": 10},
+        }
+        return 0, json.dumps(payload), ""
+
+    extractor = ClaudeCodeExtractor(runner=mock_runner)
+    extractor.extract(b"%PDF-1.4 sample", "test.pdf")
+
+    assert "--allowedTools" in captured_argv
+    allowed_idx = captured_argv.index("--allowedTools")
+    assert captured_argv[allowed_idx + 1] == "Read(./invoice.pdf)"
+
+
+@pytest.mark.safety
+def test_intake_conflict_rolls_back_invoice() -> None:
+    conn = _conn()
+
+    class FailingIntakeRepo(SqliteRepository):
+        def insert_document_intake(self, intake: Any) -> None:
+            raise DuplicateRecord("Simulated conflict during intake write")
+
+    repo = FailingIntakeRepo(conn)
+    service = APService(repo, _FixedClock())
+    pdf = _read_pdf("acme-po110-ok.pdf")
+
+    with pytest.raises(DuplicateRecord, match="Simulated conflict"):
+        service.ingest_document(pdf, "acme-po110-ok.pdf", FakeExtractor())
+
+    cur = conn.cursor()
+    assert cur.execute("SELECT count(*) FROM invoices").fetchone()[0] == 10
+
+
+def test_anthropic_prompt_has_no_filename() -> None:
+    client = MagicMock()
+    msg = MagicMock()
+    msg.stop_reason = "end_turn"
+    block = MagicMock()
+    block.text = json.dumps(
+        {
+            "is_invoice": True,
+            "vendor_name": "ACME Supplies",
+            "vendor_invoice_number": "A-1001",
+            "po_number": "PO-110",
+            "currency": "USD",
+            "total_amount": "2500.00",
+            "document_text": "Sample text",
+        }
+    )
+    msg.content = [block]
+    msg.usage = MagicMock(input_tokens=10, output_tokens=10)
+    client.messages.create.return_value = msg
+
+    extractor = AnthropicExtractor(client=client)
+    untrusted_filename = "UNTRUSTED_INVOICE_NAME_12345.pdf"
+    extractor.extract(b"%PDF-1.4 sample", untrusted_filename)
+
+    call_kwargs = client.messages.create.call_args.kwargs
+    messages = call_kwargs["messages"]
+    text_content = messages[0]["content"][1]["text"]
+
+    assert untrusted_filename not in text_content
+    assert text_content == "Extract invoice fields from the document per JSON schema."

@@ -20,7 +20,7 @@ from app.adapters.llm_client import (
     build_extractor,
 )
 from app.adapters.sqlite_repo import SqliteRepository, connect, load_seed
-from app.agent.orchestrator import MAX_RUN_TOKENS, LLMClient, run_agent
+from app.agent.orchestrator import MAX_RUN_TOKENS, LLMClient, RunResult, run_agent
 from app.agent.tools import FaultPlan, ToolGateway
 from app.application import APService, AuditTrail, NotFound
 from app.domain import InvoiceStatus
@@ -164,15 +164,26 @@ def _cmd_ingest(service: APService, args: argparse.Namespace) -> int:
                 service,
                 max_run_tokens=args.max_run_tokens,
             )
-            print(f"run {result.run_id} on {result.invoice_id}")
-            print(f"  backend      : {args.llm} ({BACKENDS[args.llm]})")
-            print(f"  final status : {result.final_status}")
-            print(f"  terminal tool: {result.terminal_tool or '-'}")
-            print(f"  failsafe     : {result.failsafe_cause or 'no'}")
-            print(f"  steps        : {result.steps}")
-            print(f"  tokens       : {result.tokens} (budget {args.max_run_tokens})")
+            _print_run_result(result, args.llm, args.max_run_tokens)
 
     return EXIT_OK
+
+
+def _print_run_result(
+    result: RunResult,
+    backend: str,
+    max_tokens: int,
+    question: str | None = None,
+) -> None:
+    print(f"run {result.run_id} on {result.invoice_id}")
+    print(f"  backend      : {backend} ({BACKENDS[backend]})")
+    print(f"  final status : {result.final_status}")
+    print(f"  terminal tool: {result.terminal_tool or '-'}")
+    print(f"  failsafe     : {result.failsafe_cause or 'no'}")
+    print(f"  steps        : {result.steps}")
+    print(f"  tokens       : {result.tokens} (budget {max_tokens})")
+    if question is not None:
+        print(f"  question     : {question}")
 
 
 def _cmd_run(service: APService, args: argparse.Namespace) -> int:
@@ -186,16 +197,13 @@ def _cmd_run(service: APService, args: argparse.Namespace) -> int:
         service,
         max_run_tokens=args.max_run_tokens,
     )
-    print(f"run {result.run_id} on {result.invoice_id}")
-    print(f"  backend      : {args.llm} ({BACKENDS[args.llm]})")
-    print(f"  final status : {result.final_status}")
-    print(f"  terminal tool: {result.terminal_tool or '-'}")
-    print(f"  failsafe     : {result.failsafe_cause or 'no'}")
-    print(f"  steps        : {result.steps}")
-    print(f"  tokens       : {result.tokens} (budget {args.max_run_tokens})")
     review = service.audit_trail(args.invoice_id).review
-    if review is not None and "question" in review.payload:
-        print(f"  question     : {review.payload['question']}")
+    question = (
+        str(review.payload["question"])
+        if review is not None and "question" in review.payload
+        else None
+    )
+    _print_run_result(result, args.llm, args.max_run_tokens, question)
     return EXIT_OK
 
 
