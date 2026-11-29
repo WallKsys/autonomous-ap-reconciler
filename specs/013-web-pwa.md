@@ -1,0 +1,142 @@
+# Spec 013 — Web responsive + PWA
+
+**Depende de:** 012 mergeado. Enmienda aprobada por el owner: CLAUDE.md §2 (límite de 15 a 21
+archivos), §6.14 y §10, más una ampliación de `tests/test_architecture.py` (archivos permitidos y
+límite).
+
+## Objetivo
+Una web mobile-first que se instala como app (PWA) en el celular y le da una cara al asistente del
+slice 012: un chat, un botón para adjuntar el PDF, el saldo y la traza de cada factura.
+
+La web **no tiene lógica propia ni acceso directo a la DB**. Todo pasa por `AssistantSession` →
+`McpToolProvider` → `ap-mcp` → core. Una web que puede pagar se trata como superficie de ataque:
+token obligatorio, sin CORS, defensa contra CSRF y DNS rebinding, y salida siempre como texto (nunca
+HTML).
+
+## Archivos
+| Acción | Ruta |
+|---|---|
+| Crear | `app/web.py` (composición raíz HTTP, `http.server` de stdlib) |
+| Crear | `app/static/index.html` (estructura y CSS, sin JS inline) |
+| Crear | `app/static/app.js` (UI del chat) |
+| Crear | `app/static/sw.js` (service worker: cachea solo el shell) |
+| Crear | `app/static/manifest.webmanifest`, `app/static/icon.svg` |
+| Modificar | `tests/test_architecture.py` (agregar los 6 archivos a `ALLOWED_FILES`; `MAX_NON_EMPTY_PRODUCTION_FILES` de 15 a 21) |
+| Modificar | `README.md`, `README.es.md` (sección "Use it from your phone") |
+| Crear | `tests/test_web.py` |
+
+Quedan 21 archivos de producción no vacíos. Sin dependencias nuevas. Los estáticos se leen con
+`importlib.resources` desde `app.static`; si `uv_build` no los incluye en el paquete → `BLOCKER`.
+
+## Fuera de alcance
+TLS propio (se usa un túnel), usuarios y contraseñas, multiusuario real, push notifications, modo
+offline funcional (sin red solo se muestra "offline") y Telegram (014).
+
+## Servidor (`app/web.py`)
+- **Ejecución**:
+  `uv run python -m app.web [--host 127.0.0.1] [--port 8765] [--token T] [--public-host H ...] [--db …] [--inbox …] [--llm B] [--run-llm B]`.
+  El default de `--llm` y `--run-llm` es `fake`. Los flags tienen fallback a env (`AP_WEB_TOKEN`,
+  `AP_DB_PATH`, `AP_INBOX_DIR`, `AP_LLM`).
+- Usa `http.server.ThreadingHTTPServer` con un timeout de socket de 300 s.
+- Mantiene **un** `McpToolProvider` compartido (un solo subproceso `ap-mcp`, que ya serializa las
+  llamadas) y un `AssistantSession` por sesión web.
+- Al arrancar, escribe en **stderr con `logging`** (no `print`, §10) la URL de acceso con el token en el
+  fragmento: `http://127.0.0.1:8765/#token=…`.
+- **Token siempre obligatorio** en `/api/*`, como `Authorization: Bearer <token>`, comparado con
+  `hmac.compare_digest`.
+  - Sin `--token`: en loopback se genera uno al azar (`secrets.token_urlsafe(32)`); en un host que no
+    es loopback, el servidor **no arranca** (exit 1).
+  - Motivo: sin token, cualquier página abierta en el navegador podría hacer POST a `localhost` y
+    escribir "pay INV-001" (CSRF).
+- **Defensas por request**:
+  - `Host` fuera del allowlist → 421. El allowlist es `localhost`, `127.0.0.1`, el `--host` y cada
+    `--public-host`; esto defiende contra DNS rebinding.
+  - Un `Origin` presente y distinto del propio → 403.
+  - `POST` sin `Content-Type: application/json` → 415.
+  - Sin headers CORS: el navegador bloquea cualquier llamada cross-origin.
+- **Límites**: body de hasta 7 MB (el PDF en base64), texto de hasta 4 000 caracteres, un adjunto por
+  mensaje, hasta 5 sesiones vivas, TTL de 30 min por inactividad (se descarta la menos usada) y un
+  mensaje en curso por sesión (otro simultáneo → 409).
+- **Headers en todas las respuestas**:
+  - `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
+  - `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` y `Cache-Control: no-store`
+    en `/api/*`.
+- **Errores**: siempre un JSON genérico `{"error": {"code", "message"}}`, nunca un traceback.
+
+## API (JSON, todas con token)
+| Método y ruta | Body | Respuesta |
+|---|---|---|
+| `POST /api/session` | `{}` | `{"session_id"}` (`secrets.token_urlsafe(24)`) |
+| `POST /api/chat` | `{"session_id", "text", "attachment_b64"?}` | `Reply`: `text`, `tool_events: [{tool, ok, error_code}]`, `failsafe_cause` |
+| `GET /api/balance?session_id=…` | — | salida de `get_cash_balance` vía MCP |
+| `GET /api/invoices/<INV-\d{3}>/audit?session_id=…` | — | `get_audit_trail` vía MCP, **solo** para facturas en el scope de esa sesión (si no, 404) |
+
+- Un adjunto se decodifica en el host y pasa por `AssistantSession.send(text, [bytes])`. La validación
+  (`%PDF-`, 5 MB) es la del spec 012: si falla → 400, sin llamar al LLM.
+- **Rutas estáticas**: `/`, `/app.js`, `/sw.js` (con `Service-Worker-Allowed: /`),
+  `/manifest.webmanifest` y `/icon.svg`, servidas desde una tabla fija de nombres a content types.
+  Cualquier otra ruta → 404, sin resolver paths del filesystem.
+
+## UI (`index.html` + `app.js`)
+- Mobile-first: barra superior con el saldo, el chat con burbujas, el botón para adjuntar
+  (`<input type="file" accept="application/pdf">`) y el de enviar. Soporta modo oscuro con
+  `prefers-color-scheme`. La UI está en inglés; el asistente responde en el idioma del usuario.
+- El token sale de `#token=` en la primera carga, se guarda en `localStorage` (envuelto en
+  `try/catch`) y se borra del fragmento con `history.replaceState`. Sin token, la UI pide pegarlo.
+- Cada respuesta muestra chips con los `tool_events` (por ejemplo `ingest_invoice_pdf ✓`,
+  `pay_invoice ✓` o `pay_invoice ✗ SCOPE_VIOLATION`). Al terminar se refresca el saldo.
+- Cada factura en scope tiene un link "trace" que abre su audit resumido: origen, runs, ticket y pago.
+- **Todo texto que viene del servidor se inserta con `textContent`**: prohibidos `innerHTML`,
+  `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval` y `new Function`.
+
+## PWA
+- **`manifest.webmanifest`**: `name` "AP Assistant", `short_name` "AP", `start_url` "/",
+  `display` "standalone", `background_color` y `theme_color`, y un ícono `icon.svg` con `sizes: any` y
+  `purpose: any maskable`.
+- **`sw.js`**: un cache versionado con el shell (`/`, `/app.js`, `/manifest.webmanifest`,
+  `/icon.svg`); **`/api/*` se resuelve siempre de la red y nunca se cachea**. Sin red, el shell abre
+  y el chat muestra "offline".
+- **Instalación**:
+  - en `localhost` funciona tal cual;
+  - en el celular necesita HTTPS: `cloudflared tunnel --url http://127.0.0.1:8765` y
+    `--public-host <host>.trycloudflare.com`;
+  - en la Wi-Fi local por `http://<ip>` funciona como página y como acceso directo, sin service
+    worker.
+
+  El README documenta los tres casos y que **compartir la URL con el token equivale a dar acceso para
+  pedir pagos**.
+
+## Criterios de aceptación (`tests/test_web.py`)
+El servidor corre en un hilo con puerto 0. Las requests usan `urllib`. El e2e usa el `ap-mcp` real con
+`--llm fake`; el resto, un `ToolProvider` falso.
+
+| # | Test | Marca |
+|---|---|---|
+| 1 | `test_api_requires_token_constant_time` (sin token o con uno incorrecto → 401 en cada ruta `/api/*`; usa `hmac.compare_digest`) | `safety` |
+| 2 | `test_non_loopback_without_token_refuses_to_start` | `safety` |
+| 3 | `test_host_origin_and_content_type_guards` (Host ajeno → 421; Origin ajeno → 403; POST sin JSON → 415; ninguna respuesta con headers CORS) | `safety` |
+| 4 | `test_body_text_and_attachment_limits` (> 7 MB → 413; texto > 4 000 → 400; adjunto no PDF → 400 sin llamar al LLM) | `safety` |
+| 5 | `test_e2e_chat_attach_pay_and_balance` (EV-11 + "pay this invoice" → `pay_invoice ✓`; saldo USD −250000) | — |
+| 6 | `test_sessions_are_isolated` (la sesión B no puede pagar ni ver el audit de una factura ingerida en la sesión A) | `safety` |
+| 7 | `test_one_inflight_message_per_session` (concurrente → 409) | `safety` |
+| 8 | `test_session_cap_and_ttl_eviction` | — |
+| 9 | `test_security_headers_on_every_response` (CSP sin `unsafe-eval` y con `script-src 'self'`; `nosniff`; `no-store` en `/api/*`) | `safety` |
+| 10 | `test_app_js_never_renders_html` (análisis estático: ninguna de las APIs prohibidas en `app.js` ni scripts inline en `index.html`) | `safety` |
+| 11 | `test_service_worker_never_caches_api` (la lista del cache es exactamente el shell y `/api/` es network-only) | `safety` |
+| 12 | `test_manifest_is_installable` (JSON válido con los campos de arriba) | — |
+| 13 | `test_static_routes_fixed_table_no_traversal` (`/../app/web.py`, `/static/../x`, `%2e%2e` → 404; content types correctos) | `safety` |
+| 14 | `test_errors_are_generic_json` (excepción interna → sin traceback ni texto de la excepción) | `safety` |
+
+## Verificación
+```bash
+uv sync --dev && uv run ruff check . && uv run ruff format --check . && uv run mypy app \
+  && uv run pytest -q && uv run python -m evals.run_evals --llm fake
+```
+Manual, fuera de CI: `uv run python -m app.web --llm claude-code`, abrir la URL del log, adjuntar un
+PDF demo y "pay this invoice". Después, con un túnel, instalar la PWA en el celular.
+
+## Foco de revisión
+- Que no haya ninguna ruta a la DB que no pase por el MCP.
+- Que el token sea obligatorio siempre y que funcionen las defensas contra CSRF y DNS rebinding.
+- Que nada del servidor se renderice como HTML y que el service worker no cachee la API.
+- Que el límite de archivos solo haya subido a 21, con los 6 archivos listados.

@@ -43,12 +43,15 @@ app/agent/assistant.py       Asistente de chat: puertos, loop, scope, budgets, f
 app/agent/prompts.py         Único lugar con prompts
 app/cli.py                   Composición raíz CLI
 app/mcp_server.py            Composición raíz MCP (spec 011): servidor stdio `ap-mcp`
+app/web.py                   Composición raíz HTTP (spec 013): web + API del chat
+app/static/                  index.html, app.js, sw.js, manifest.webmanifest, icon.svg (spec 013)
 evals/cases.json, evals/run_evals.py
 ```
-Solo las composiciones raíz (`app/cli.py`, `app/mcp_server.py`) instancian adapters.
+Solo las composiciones raíz (`app/cli.py`, `app/mcp_server.py`, `app/web.py`) instancian adapters.
 Los `__init__.py` de `app/`, `app/adapters/`, `app/agent/` y `evals/` existen y están vacíos.
 
-Límite duro: **≤ 15 archivos de producción no vacíos** bajo `app/` y `evals/`. `test_architecture.py`
+Límite duro: **≤ 21 archivos de producción no vacíos** bajo `app/` y `evals/` (15 hasta spec 012;
+enmendado en spec 013 por la web y sus estáticos). `test_architecture.py`
 verifica que cada archivo exista en la lista permitida. Agrupa por cohesión: nada de un archivo por DTO,
 excepción o interfaz.
 
@@ -62,7 +65,7 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
 | `app.application` | `app.domain`, stdlib (`hashlib`, `json`, `contextlib`, `uuid`…) | `sqlite3`, `psycopg`, `pydantic`, `anthropic`, `app.agent`, `app.adapters`, `app.cli` |
 | `app.agent` | `app.application`, `app.domain`, `pydantic`, stdlib | `sqlite3`, `psycopg`, `anthropic`, `app.adapters`, `app.cli` |
 | `app.adapters` | todo lo anterior + `sqlite3`, `anthropic` | `app.cli` |
-| `app.cli`, `app.mcp_server`, `evals` | todo | — |
+| `app.cli`, `app.mcp_server`, `app.web`, `evals` | todo | — |
 
 `adapters/llm_client.py` implementa el puerto `LLMClient` definido en `agent/orchestrator.py`;
 `app.agent` jamás importa `app.adapters`. El paquete `mcp` solo se importa en `app/mcp_server.py` y,
@@ -179,6 +182,13 @@ desde spec 012, en `app/adapters/mcp_client.py`.
     que el usuario escribió. Fuera de scope → `SCOPE_VIOLATION`, sin llegar al server. El LLM del
     chat nunca recibe el PDF, su texto ni el nombre original del archivo: los adjuntos se renombran
     en el host (`upload-<sha256[:16]>.pdf`).
+14. **Canal web** (spec 013). La web no toca la DB: todo pasa por `AssistantSession` y el MCP.
+    - Token **siempre** obligatorio en `/api/*` (`hmac.compare_digest`). En un host que no es loopback,
+      sin token explícito, el servidor no arranca.
+    - Allowlist de `Host` (DNS rebinding), rechazo de `Origin` ajeno, solo JSON y sin CORS (CSRF).
+    - Límites de body y de sesiones, y un mensaje en curso por sesión.
+    - CSP sin scripts inline ni `eval`. Lo que viene del servidor se renderiza solo con `textContent`.
+    - El service worker nunca cachea `/api/*`. HTTPS solo mediante túnel, no en el servidor.
 
 ## 7. Reglas del agente (fail-closed)
 1. Presupuesto: máximo 10 tool calls por run. La misma llamada idéntica (nombre + input canónico) más de
@@ -240,7 +250,8 @@ desde spec 012, en `app/adapters/mcp_client.py`.
 - Dominio: `@dataclass(frozen=True, slots=True)` y funciones puras.
 - Errores, jerarquía pequeña: `domain.DomainError ⊃ PolicyViolation, InvalidTransition`;
   `application.ApplicationError ⊃ NotFound, IdempotencyConflict`.
-- `print` solo en `cli.py` y `evals/run_evals.py`. Sin código muerto, sin `TODO`.
+- `print` solo en `cli.py` y `evals/run_evals.py`. Los servidores (`mcp_server.py`, `web.py`) escriben
+  solo con `logging` a stderr. Sin código muerto, sin `TODO`.
 
 ## 11. Comandos de verificación
 ```bash
@@ -302,7 +313,7 @@ monedas, tools).
 | 010 | Facturas de servicios de Argentina (ARS, empresas adheridas, vencimientos) | §3, §6.1, §6.6, §6.10, §6.11 (incluidas en esta versión) |
 | 011 | Servidor MCP `ap-mcp` (SDK oficial `mcp`) | §2, §6.12, §9 y ampliación aditiva de `test_architecture.py` (incluidas en esta versión) |
 | 012 | Asistente conversacional (cliente MCP, budgets de chat) | §2, §6.13, §7.9, §8.4 y ampliación aditiva de `test_architecture.py` (incluidas en esta versión) |
-| 013 | Web responsive + PWA | §2 |
+| 013 | Web responsive + PWA | §2 (límite a 21), §6.14, §10 y ampliación de `test_architecture.py` (incluidas en esta versión) |
 | 014 | Bot de Telegram (allowlist de `chat_id`) | §2 |
 
 Invariante de todo el roadmap: ningún canal, chat ni extractor envía montos, destinos, claves ni
