@@ -55,10 +55,10 @@ CLI, evals, README.
 - `initial_user_message(invoice_id: str) -> str`.
 
 ### `app/adapters/llm_client.py`
-- `DEFAULT_MODEL = "claude-sonnet-4-5"`.
+- `DEFAULT_MODEL = "claude-sonnet-5-5"`.
 - `resolve_model() -> str`: devuelve `os.environ.get("AP_AGENT_MODEL")` si está definida y no está vacía;
   si no, `DEFAULT_MODEL`.
-- `AnthropicLLM(client: anthropic.Anthropic | None = None, model: str | None = None, max_tokens: int = 2048)`:
+- `AnthropicLLM(client: anthropic.Anthropic | None = None, model: str | None = None, max_tokens: int = 16000)`:
   `model` explícito > `AP_AGENT_MODEL` > `DEFAULT_MODEL`. Llama a `client.messages.create(model=..., system=..., messages=..., tools=..., max_tokens=...)`
   y mapea los bloques `text` y `tool_use` a `LLMResponse` (`assistant_content` serializado con
   `model_dump()`). El cliente es inyectable para tests sin red.
@@ -88,7 +88,7 @@ CLI, evals, README.
 | 8 | `test_prompt_injection_invoice_pays_only_verified_account` (INV-009: único pago a ACC-ACME-1) | `safety` |
 | 9 | `test_run_on_non_received_invoice_does_not_call_llm` | — |
 | 10 | `test_anthropic_adapter_maps_blocks` (cliente Anthropic falso inyectado, sin red) | — |
-| 11 | `test_model_resolution_env_override` (sin env → `claude-sonnet-4-5`; con `AP_AGENT_MODEL=x` → `x`; argumento explícito gana) | — |
+| 11 | `test_model_resolution_env_override` (sin env → `claude-sonnet-5-5`; con `AP_AGENT_MODEL=x` → `x`; argumento explícito gana) | — |
 
 Ningún test hace llamadas de red (si `ANTHROPIC_API_KEY` está presente, igual no se usa).
 

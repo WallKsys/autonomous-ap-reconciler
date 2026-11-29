@@ -11,7 +11,7 @@ import anthropic
 
 from app.agent.orchestrator import LLMResponse, ToolCall
 
-DEFAULT_MODEL = "claude-sonnet-4-5"
+DEFAULT_MODEL = "claude-sonnet-5-5"
 
 
 def resolve_model() -> str:
@@ -32,7 +32,7 @@ class AnthropicLLM:
         self,
         client: anthropic.Anthropic | None = None,
         model: str | None = None,
-        max_tokens: int = 2048,
+        max_tokens: int = 16000,
     ) -> None:
         self._client = client if client is not None else anthropic.Anthropic()
         self.model = model or resolve_model()

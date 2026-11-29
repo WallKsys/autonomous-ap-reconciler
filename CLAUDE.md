@@ -136,7 +136,7 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
    seguro.
 5. Si la factura ya no está en `RECEIVED` al empezar, el run no llama al LLM y registra un único paso.
 6. Modelo: se lee de la variable de entorno `AP_AGENT_MODEL`; si no está definida, se usa el default
-   `claude-sonnet-4-5`. El default vive en una sola constante (`DEFAULT_MODEL` en
+   `claude-sonnet-5-5`. El default vive en una sola constante (`DEFAULT_MODEL` en
    `app/adapters/llm_client.py`). **Tests y CI nunca llaman a la red**: usan `ScriptedLLM`,
    `PolicyFollowingFakeLLM` y `RogueFakeLLM`.
 7. Los prompts viven solo en `app/agent/prompts.py`.
@@ -180,7 +180,7 @@ uv sync --dev && uv run ruff check . && uv run ruff format --check . && uv run m
 ```
 Opcional, con red, fuera de CI (el modelo se puede sobrescribir):
 ```bash
-ANTHROPIC_API_KEY=... AP_AGENT_MODEL=claude-sonnet-4-5 \
+ANTHROPIC_API_KEY=... AP_AGENT_MODEL=claude-sonnet-5-5 \
   uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9
 ```
 

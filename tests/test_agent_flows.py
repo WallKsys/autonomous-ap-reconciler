@@ -425,12 +425,12 @@ def test_anthropic_adapter_maps_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_model_resolution_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     client: Any = SimpleNamespace(messages=None)
     monkeypatch.delenv("AP_AGENT_MODEL", raising=False)
-    assert DEFAULT_MODEL == "claude-sonnet-4-5"
-    assert resolve_model() == "claude-sonnet-4-5"
-    assert AnthropicLLM(client=client).model == "claude-sonnet-4-5"
+    assert DEFAULT_MODEL == "claude-sonnet-5-5"
+    assert resolve_model() == "claude-sonnet-5-5"
+    assert AnthropicLLM(client=client).model == "claude-sonnet-5-5"
 
     monkeypatch.setenv("AP_AGENT_MODEL", "")
-    assert resolve_model() == "claude-sonnet-4-5"
+    assert resolve_model() == "claude-sonnet-5-5"
 
     monkeypatch.setenv("AP_AGENT_MODEL", "x")
     assert resolve_model() == "x"
@@ -451,3 +451,20 @@ def test_prompts_cover_required_rules() -> None:
     ):
         assert fragment in text
     assert "INV-004" in initial_user_message("INV-004")
+
+
+def test_anthropic_adapter_default_max_tokens_leaves_room_for_thinking() -> None:
+    message = Message(
+        id="msg_2",
+        type="message",
+        role="assistant",
+        model=DEFAULT_MODEL,
+        content=[TextBlock(type="text", text="ok")],
+        stop_reason="end_turn",
+        stop_sequence=None,
+        usage={"input_tokens": 1, "output_tokens": 1},  # type: ignore[arg-type]
+    )
+    fake_messages = _FakeMessages(message)
+    llm = AnthropicLLM(client=SimpleNamespace(messages=fake_messages), model="m")  # type: ignore[arg-type]
+    llm.complete("s", [{"role": "user", "content": "go"}], [])
+    assert fake_messages.kwargs["max_tokens"] == 16_000

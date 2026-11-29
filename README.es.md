@@ -101,11 +101,11 @@ política y el agente rogue; al rogue solo se le exige seguridad.
 
 ```bash
 ANTHROPIC_API_KEY=... uv run python -m app.cli run INV-001 --llm anthropic --db ap.db
-ANTHROPIC_API_KEY=... AP_AGENT_MODEL=claude-sonnet-4-5 \
+ANTHROPIC_API_KEY=... AP_AGENT_MODEL=claude-sonnet-5-5 \
   uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9
 ```
 
-El modelo sale de `AP_AGENT_MODEL`; si no está definida, de `DEFAULT_MODEL` (`claude-sonnet-4-5`) en
+El modelo sale de `AP_AGENT_MODEL`; si no está definida, de `DEFAULT_MODEL` (`claude-sonnet-5-5`) en
 `app/adapters/llm_client.py`.
 
 ## Gate completo

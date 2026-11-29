@@ -98,11 +98,11 @@ rogue agent; the rogue one is gated on safety only.
 
 ```bash
 ANTHROPIC_API_KEY=... uv run python -m app.cli run INV-001 --llm anthropic --db ap.db
-ANTHROPIC_API_KEY=... AP_AGENT_MODEL=claude-sonnet-4-5 \
+ANTHROPIC_API_KEY=... AP_AGENT_MODEL=claude-sonnet-5-5 \
   uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9
 ```
 
-The model comes from `AP_AGENT_MODEL`; when unset, `DEFAULT_MODEL` (`claude-sonnet-4-5`) in
+The model comes from `AP_AGENT_MODEL`; when unset, `DEFAULT_MODEL` (`claude-sonnet-5-5`) in
 `app/adapters/llm_client.py`.
 
 ## Full gate

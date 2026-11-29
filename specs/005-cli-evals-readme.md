@@ -24,7 +24,7 @@ precisión de decisión con 0% de fallos de seguridad financiera.
 - `run <invoice_id> --llm {fake,rogue,anthropic} [--simulate-timeout]`: compone `SqliteRepository →
   APService → ToolGateway(FaultPlan) → LLM → run_agent` e imprime un resumen (estado final, tool
   terminal, failsafe, y la pregunta para el humano si aplica). `anthropic` requiere
-  `ANTHROPIC_API_KEY` y respeta `AP_AGENT_MODEL` (default `claude-sonnet-4-5`).
+  `ANTHROPIC_API_KEY` y respeta `AP_AGENT_MODEL` (default `claude-sonnet-5-5`).
 - `audit <invoice_id> [--json]`: reconstruye **solo desde la DB** el encabezado (estado,
   `review_reason`, `review_payload`), cada run ordenado por `created_at` con su tabla de pasos (step,
   tool, input, output resumido a 120 caracteres, reasoning, outcome), y el pago con sus asientos y la
