@@ -12,7 +12,7 @@ El repo debe poder recorrerse en 15 minutos. La compacidad es un requisito, no u
 
 ## 1. Roles y reglas de trabajo
 - **Claude**: planificador y revisor. Autor de `CLAUDE.md` y `specs/`.
-- **Antigravity**: implementador. Ejecuta un slice por vez, en orden `001 → 007`.
+- **Antigravity**: implementador. Ejecuta un slice por vez, en orden `001 → 014` (ver §14).
 - **Owner humano**: único que aprueba cambios a esta constitución o a criterios de aceptación.
 
 Reglas para el implementador:
@@ -80,7 +80,8 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
 3. Cada conexión ejecuta `PRAGMA foreign_keys = ON`.
 4. La escritura de un pago es **una sola transacción `BEGIN IMMEDIATE`**: insert en `payments` + 2 filas
    en `ledger_entries` + `invoices.status = 'PAID'`. Todo o nada.
-5. `payments`, `ledger_entries` y `agent_audit_log` son inmutables (triggers). Nunca `UPDATE`/`DELETE`.
+5. `payments`, `ledger_entries`, `agent_audit_log` y `document_intake` son inmutables (triggers).
+   Nunca `UPDATE`/`DELETE`.
 6. Los constraints de la DB son la última línea de defensa, no la única: la aplicación valida antes, y si
    igual salta un `IntegrityError` en una carrera, relee y responde de forma idempotente.
 7. Timestamps en UTC ISO-8601 vía `Clock` inyectado (determinismo en tests).
@@ -95,6 +96,8 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
 5. Una factura se paga como máximo una vez (`UNIQUE(payments.invoice_id)`), con cualquier clave.
 6. `request_human_input` y `flag_for_human_review` son idempotentes por estado: repetirlos sobre una
    factura que ya está en ese estado devuelve el ticket existente.
+7. La ingesta de documentos es idempotente por `sha256` del archivo: el mismo archivo devuelve el
+   intake original con `replayed=true`, sin volver a llamar al extractor y sin filas nuevas.
 
 ## 6. Diseño de Tools / Anti-Corruption Layer
 1. Cada tool tiene un modelo de input pydantic v2 con `ConfigDict(extra="forbid", strict=True)`, IDs
@@ -125,6 +128,14 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
 | `request_human_input` | terminal | `invoice_id`, `question`, `candidate_account_ids` |
 | `flag_for_human_review` | terminal | `invoice_id`, `reason_codes`, `summary` |
 
+10. **Ingesta de documentos** (spec 008). El extractor no es un agente: hace una llamada, no tiene tools
+    de escritura y su salida (`ExtractedInvoice`) es una **propuesta no confiable**. Su schema no tiene
+    cuenta, CBU, estado, `invoice_id` ni `vendor_id`. El core resuelve el proveedor por el registro
+    `vendors` y la OC por la DB, asigna el `invoice_id`, parsea el monto con aritmética entera y
+    enmascara toda secuencia de ≥ 20 dígitos del texto. El monto extraído solo entra como monto de la
+    factura, y `decide()` lo revalida contra la OC y los límites antes de cualquier pago. Ante
+    cualquier duda: `REJECTED` o `ACCEPTED_FOR_REVIEW`, nunca un pago.
+
 ## 7. Reglas del agente (fail-closed)
 1. Presupuesto: máximo 10 tool calls por run. La misma llamada idéntica (nombre + input canónico) más de
    2 veces → failsafe.
@@ -149,13 +160,16 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
    tool calls, 2 repeticiones idénticas y `max_run_tokens` 120 000; por suite de evals
    `--max-total-tokens` 600 000 y corte tras 3 runs seguidos con fallo del LLM. Ningún camino reintenta
    sin techo: superar un límite termina en failsafe o en gate FAIL, nunca en más llamadas.
+   Extractor (spec 008): una llamada por documento, `max_tokens` 2 000, el mismo timeout y los mismos
+   reintentos de red del backend, PDF ≤ 5 MB. Si falla → `REJECTED / EXTRACTION_FAILED`.
 
 ## 8. Audit trail
 1. Cada tool call (incluidas las que fallan, se bloquean, se saltean, el failsafe y el mensaje final del
    LLM) produce **exactamente una fila** en `agent_audit_log`: `run_id`, `step` contiguo desde 1,
    `tool_name`, `tool_input` (JSON sin `reasoning`), `tool_output` (JSON), `reasoning`, `outcome`.
 2. `uv run python -m app.cli audit <invoice_id>` reconstruye la historia completa **solo desde la DB**:
-   estado de la factura, cada run con sus pasos, el ticket de revisión y el pago con sus asientos.
+   el origen (el documento ingerido, si existe), el estado de la factura, cada run con sus pasos, el
+   ticket de revisión y el pago con sus asientos.
 3. `uv run python -m evals.run_evals --llm <backend> --record docs/evals/<backend>` deja evidencia
    versionable (spec 007): reporte JSON, snapshot markdown con gráficos Mermaid y la traza de cada run
    reconstruida desde la DB del caso, con el mismo enmascarado del audit.
@@ -221,3 +235,23 @@ Commit: `slice-00X: <título>`.
 - [ ] Audit completo y contiguo; `audit` CLI reconstruye solo desde DB.
 - [ ] `git diff` sobre tests protegidos: sin borrados, skips ni aserciones debilitadas.
 - [ ] Solo `uv` para dependencias; `uv.lock` actualizado y coherente con `pyproject.toml`.
+
+## 14. Roadmap 008–014 (asistente de pagos)
+Objetivo: un asistente conversacional (PWA y Telegram) que recibe un PDF y "pay this invoice", y que
+paga **solo a través del core**, con un servidor MCP propio entre los canales y el core. Cada slice
+trae su spec y su enmienda: lo que no esté enmendado acá sigue prohibido (archivos, dependencias,
+monedas, tools).
+
+| Slice | Tema | Enmienda que traerá |
+|---|---|---|
+| 008 | Ingesta de facturas PDF (B2B) | §4.5, §5.7, §6.10, §7.8 (incluidas en esta versión) |
+| 009 | Saldo multi-moneda y `INSUFFICIENT_FUNDS` | §3, §4 |
+| 010 | Facturas de servicios de Argentina (ARS, empresas adheridas, vencimientos) | §3, §6 |
+| 011 | Servidor MCP `ap-mcp` (SDK oficial `mcp`) | §2, §9 |
+| 012 | Asistente conversacional (cliente MCP, budgets de chat) | §2, §6, §7 |
+| 013 | Web responsive + PWA | §2 |
+| 014 | Bot de Telegram (allowlist de `chat_id`) | §2 |
+
+Invariante de todo el roadmap: ningún canal, chat ni extractor envía montos, destinos, claves ni
+estados al core. El límite de archivos (§2) y su test solo se amplían en el slice que agrega el
+archivo, con aprobación del owner.
