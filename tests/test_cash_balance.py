@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.adapters.llm_client import ExtractionAborted, RogueFakeLLM
+from app.adapters.llm_client import AnthropicExtractor, RogueFakeLLM
 from app.adapters.sqlite_repo import SqliteRepository, connect, load_seed
 from app.agent.orchestrator import run_agent
 from app.agent.tools import ToolGateway
@@ -325,49 +325,68 @@ def test_review_evidence_includes_available_cents() -> None:
 
 @pytest.mark.safety
 def test_extraction_failure_cause_recorded_without_details(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    conn = _conn()
-    service = _service(conn)
-    repo = SqliteRepository(conn)
-    pdf = build_pdf_bytes(["Vendor: ACME Supplies", "Total: USD 100.00"])
-
     class LeakyExtractor(DocumentExtractor):
         def extract(self, pdf_bytes: bytes, filename: str) -> Extraction:
             raise RuntimeError("secret sk-ant-api03-sensitive_data_12345")
 
-    # 1. RuntimeError with secrets
-    receipt = service.ingest_document(pdf, "test_secret.pdf", LeakyExtractor())
-    assert receipt.failure_cause == "RuntimeError"
+    # a. Service
+    conn_a = _conn()
+    service_a = _service(conn_a)
+    repo_a = SqliteRepository(conn_a)
+    pdf_a = build_pdf_bytes(["Vendor: Service Leak Vendor", "Total: USD 111.00"])
 
-    intakes = repo.list_failed_attempts(receipt.sha256)
-    assert len(intakes) == 1
-    stored = intakes[0]
-    assert stored.failure_cause == "RuntimeError"
+    receipt_a = service_a.ingest_document(pdf_a, "invoice_service.pdf", LeakyExtractor())
+    assert receipt_a.failure_cause == "RuntimeError"
 
-    # Confirm neither 'secret' nor 'sk-ant' is in failure_cause or extraction
-    assert "secret" not in (stored.failure_cause or "")
-    assert "sk-ant" not in (stored.failure_cause or "")
+    intakes_a = repo_a.list_failed_attempts(receipt_a.sha256)
+    assert len(intakes_a) == 1
+    stored_a = intakes_a[0]
+    assert stored_a.failure_cause == "RuntimeError"
 
-    # CLI ingest output also prints cause without details
-    db_file = str(tmp_path / "cli_leak_test.db")
-    cli_main(["init-db", "--db", db_file])
-    cli_main(["seed", "--db", db_file])
+    dump_a = "\n".join(conn_a.iterdump())
+    assert "secret" not in dump_a
+    assert "sk-ant" not in dump_a
+
+    # b. AnthropicExtractor real with stub client
+    conn_b = _conn()
+    service_b = _service(conn_b)
+    pdf_b = build_pdf_bytes(["Vendor: Anthropic Stub Vendor", "Total: USD 222.00"])
+
+    stub_client = MagicMock()
+    stub_response = MagicMock()
+    stub_response.stop_reason = "max_tokens"
+    stub_client.messages.create.return_value = stub_response
+
+    extractor_b = AnthropicExtractor(client=stub_client)
+    receipt_b = service_b.ingest_document(pdf_b, "test_abort_anthropic.pdf", extractor_b)
+    assert receipt_b.failure_cause == "stop_reason=max_tokens"
+
+    # c. CLI
+    db_c = str(tmp_path / "cli_leak.db")
+    assert cli_main(["init-db", "--db", db_c]) == 0
+    assert cli_main(["seed", "--db", db_c]) == 0
+
+    pdf_c_path = tmp_path / "test_cli_leak.pdf"
+    pdf_c_bytes = build_pdf_bytes(["Vendor: CLI Leak Vendor", "Total: USD 333.00"])
+    pdf_c_path.write_bytes(pdf_c_bytes)
+
+    monkeypatch.setattr("app.cli.build_extractor", lambda backend: LeakyExtractor())
     capsys.readouterr()
 
-    # Stub extractor via Anthropic
-    client = MagicMock()
-    msg = MagicMock()
-    msg.stop_reason = "max_tokens"
-    client.messages.create.return_value = msg
+    code = cli_main(["ingest", str(pdf_c_path), "--db", db_c])
+    assert code == 0
 
-    class AbortingExtractor(DocumentExtractor):
-        def extract(self, pdf_bytes: bytes, filename: str) -> Extraction:
-            raise ExtractionAborted("max_tokens")
+    captured = capsys.readouterr()
+    cli_output = captured.out + captured.err
+    assert "cause" in cli_output
+    assert "RuntimeError" in cli_output
+    assert "secret" not in cli_output
+    assert "sk-ant" not in cli_output
 
-    receipt2 = service.ingest_document(pdf, "test_abort.pdf", AbortingExtractor())
-    assert receipt2.failure_cause == "stop_reason=max_tokens"
-
-    intakes2 = repo.list_failed_attempts(receipt2.sha256)
-    assert len(intakes2) == 2
-    assert intakes2[-1].failure_cause == "stop_reason=max_tokens"
+    conn_c = connect(db_c)
+    dump_c = "\n".join(conn_c.iterdump())
+    assert "secret" not in dump_c
+    assert "sk-ant" not in dump_c
+    conn_c.close()

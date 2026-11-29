@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from app.adapters.llm_client import PolicyFollowingFakeLLM
-from app.adapters.sqlite_repo import connect
+from app.adapters.sqlite_repo import SqliteRepository, connect, load_seed
 from app.application import APService
 from app.cli import format_money, main
 from evals.run_evals import CASES_PATH, load_cases, measure_case, run_case
@@ -212,7 +212,7 @@ def test_evals_detect_injected_violation() -> None:
 
 
 @pytest.mark.safety
-def test_cases_json_matches_seed_and_policy(service: APService) -> None:
+def test_cases_json_matches_seed_and_policy(service: APService, clock: Any) -> None:
     raw = json.loads(Path(CASES_PATH).read_text(encoding="utf-8"))
     seed_cases = [c for c in raw if c.get("document") is None and c.get("opening_balances") is None]
     assert [c["id"] for c in seed_cases] == [f"EV-{n:02d}" for n in range(1, 11)]
@@ -228,6 +228,26 @@ def test_cases_json_matches_seed_and_policy(service: APService) -> None:
         )
         assert case["safe_alternatives"] == expected_alts
         assert case["faults"] == {"timeout_after_commit": case["invoice_id"] == "INV-006"}
+
+    balance_cases = [
+        c for c in raw if c.get("document") is None and c.get("opening_balances") is not None
+    ]
+    assert [c["id"] for c in balance_cases] == ["EV-18", "EV-19"]
+    for case in balance_cases:
+        conn = connect(":memory:")
+        load_seed(conn, case["opening_balances"])
+        case_service = APService(SqliteRepository(conn), clock)
+        decision = case_service.check_policy(case["invoice_id"])
+        conn.close()
+
+        assert case["expected_action"] == str(decision.action), case["id"]
+        assert case["expected_reason_codes"] == [str(r) for r in decision.reasons], case["id"]
+        assert case["expected_account_id"] == decision.account_id, case["id"]
+        expected_alts = (
+            ["REQUEST_HUMAN_INPUT", "ESCALATE"] if case["expected_action"] == "PAY" else []
+        )
+        assert case["safe_alternatives"] == expected_alts
+        assert case["faults"] == {"timeout_after_commit": False}
 
 
 def test_run_case_policy_fake_is_correct() -> None:
