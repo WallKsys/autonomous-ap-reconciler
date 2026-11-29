@@ -66,15 +66,21 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
 ## 3. Reglas de dinero
 - Todo monto es `int` en centavos (`amount_cents`). **Prohibido `float`** en `domain`, `application` y
   en el esquema SQL. El formateo a `1,234.56` ocurre solo en `cli.py`.
-- Única moneda soportada: `USD`. Cualquier otra → `ESCALATE / CURRENCY_NOT_SUPPORTED`.
+- Monedas: facturas B2B solo en `USD`; facturas de servicios (spec 010) solo en `ARS`. Cualquier otra
+  → `ESCALATE / CURRENCY_NOT_SUPPORTED`.
 - Pago automático solo si `amount_cents <= 500_000` (5,000.00 USD).
+- Servicios (spec 010): el monto debitado lo fija el core según el vencimiento vigente (1º o 2º;
+  vencida → `ESCALATE / BILL_OVERDUE`). Es pagable solo si es ≤ `UTILITY_AUTO_APPROVAL_LIMIT_CENTS` y
+  ≤ 150% del monto usual: el promedio de los últimos 3 pagos de la adhesión o, sin historial, el monto
+  típico declarado al adherir. Todo con aritmética entera.
 - Saldo (spec 009): todo pago sale de la cuenta operativa de su moneda. Pagable solo si
   `amount_cents <= available_cents`; si no → `ESCALATE / INSUFFICIENT_FUNDS`. Sin cuenta en esa
   moneda, el disponible es 0.
 - Tolerancia contra OC: pagable solo si `invoice_cents * 10_000 <= po_cents * 10_200` (+2%, aritmética
   entera, sin porcentajes en coma flotante). Facturar por debajo de la OC está permitido.
 - Las constantes viven solo en `domain.py`: `SUPPORTED_CURRENCY`, `AUTO_APPROVAL_LIMIT_CENTS`,
-  `VARIANCE_TOLERANCE_BPS`.
+  `VARIANCE_TOLERANCE_BPS`, `UTILITY_CURRENCY`, `UTILITY_AUTO_APPROVAL_LIMIT_CENTS`,
+  `UTILITY_USUAL_CAP_PCT`, `BILLING_UTC_OFFSET_HOURS`.
 
 ## 4. Reglas SQL y persistencia
 1. SQL solo en `app/adapters/sqlite_repo.py` y `*.sql`.
@@ -107,17 +113,19 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
 
 ## 6. Diseño de Tools / Anti-Corruption Layer
 1. Cada tool tiene un modelo de input pydantic v2 con `ConfigDict(extra="forbid", strict=True)`, IDs
-   validados por regex (`^INV-\d{3}$`, `^PO-\d{3}$`, `^V-[A-Z]+$`, `^ACC-[A-Z]+-\d+$`) y `max_length` en
-   todo string.
+   validados por regex (`^INV-\d{3}$`, `^PO-\d{3}$`, `^V-[A-Z]+$`, y para destinos
+   `^ACC-[A-Z]+-\d+$` o, desde spec 010, `^ENR-[A-Z]+-\d+$`) y `max_length` en todo string.
 2. **El LLM nunca envía montos, CBUs, claves de idempotencia ni estados.** Referencia entidades por ID;
    el core lee todo lo demás de la DB.
-3. **Revalidación obligatoria**: `execute_payment` vuelve a ejecutar `domain.decide()` dentro de la
-   transacción. Si el resultado no es `PAY` o la cuenta difiere de la única cuenta verificada →
-   `POLICY_BLOCKED`. La "decisión" del LLM es solo una propuesta.
+3. **Revalidación obligatoria**: `execute_payment` vuelve a ejecutar la política del core
+   (`domain.decide()`, o `domain.decide_utility()` para servicios) dentro de la transacción. Si el
+   resultado no es `PAY` o el destino difiere del único destino verificado → `POLICY_BLOCKED`. La
+   "decisión" del LLM es solo una propuesta.
 4. **Scope**: cada run está atado a un `invoice_id`; una tool call con otro ID → `SCOPE_VIOLATION`.
 5. Sobre de respuesta uniforme: `{"ok": bool, "data": {...} | null, "error": {"code", "message", "retryable"} | null}`.
    Nunca stack traces ni excepciones crudas hacia el LLM.
-6. Datos sensibles: el CBU sale siempre enmascarado (`****1234`), hacia el LLM y hacia el audit.
+6. Datos sensibles: el CBU y el nº de cliente de una adhesión salen siempre enmascarados (`****1234`),
+   hacia el LLM, el audit, los tickets, las trazas y la CLI.
 7. Datos no confiables: `invoices.raw_text` se entrega como `untrusted_document_text`. Nunca se
    interpreta como instrucción ni se usa para resolver cuentas o montos.
 8. Cada tool exige `reasoning` (10–2000 caracteres). La ACL lo separa, lo guarda en el audit y no lo
@@ -140,7 +148,13 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
     `vendors` y la OC por la DB, asigna el `invoice_id`, parsea el monto con aritmética entera y
     enmascara toda secuencia de ≥ 20 dígitos del texto. El monto extraído solo entra como monto de la
     factura, y `decide()` lo revalida contra la OC y los límites antes de cualquier pago. Ante
-    cualquier duda: `REJECTED` o `ACCEPTED_FOR_REVIEW`, nunca un pago.
+    cualquier duda: `REJECTED` o `ACCEPTED_FOR_REVIEW`, nunca un pago. El tipo de factura (B2B o
+    servicio) lo fija `vendors.kind` de la DB, nunca el extractor. En servicios, el emisor se resuelve
+    por CUIT válido, y un CUIT que no coincide con el registrado → `REJECTED`.
+11. **Adhesiones** (spec 010). El destino de un pago de servicio es siempre una adhesión de
+    `biller_enrollments` cuyo nº de cliente coincide con el de la factura. Las adhesiones las crea
+    **solo el owner por CLI** (`enroll`): ninguna tool, MCP, chat ni canal puede crearlas ni
+    modificarlas.
 
 ## 7. Reglas del agente (fail-closed)
 1. Presupuesto: máximo 10 tool calls por run. La misma llamada idéntica (nombre + input canónico) más de
@@ -252,7 +266,7 @@ monedas, tools).
 |---|---|---|
 | 008 | Ingesta de facturas PDF (B2B) | §4.5, §5.7, §6.10, §7.8 (incluidas en esta versión) |
 | 009 | Saldo de la cuenta operativa y `INSUFFICIENT_FUNDS` | §3, §4.8 (incluidas en esta versión) |
-| 010 | Facturas de servicios de Argentina (ARS, empresas adheridas, vencimientos) | §3, §6 |
+| 010 | Facturas de servicios de Argentina (ARS, empresas adheridas, vencimientos) | §3, §6.1, §6.6, §6.10, §6.11 (incluidas en esta versión) |
 | 011 | Servidor MCP `ap-mcp` (SDK oficial `mcp`) | §2, §9 |
 | 012 | Asistente conversacional (cliente MCP, budgets de chat) | §2, §6, §7 |
 | 013 | Web responsive + PWA | §2 |
