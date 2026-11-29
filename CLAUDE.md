@@ -39,9 +39,11 @@ app/adapters/llm_client.py   AnthropicLLM + ClaudeCodeLLM + fakes deterministas
 app/agent/tools.py           ACL: contratos y gateway de tools
 app/agent/orchestrator.py    Puerto LLMClient + loop agéntico + failsafe
 app/agent/prompts.py         Único lugar con prompts
-app/cli.py                   Composición raíz (único que instancia adapters)
+app/cli.py                   Composición raíz CLI
+app/mcp_server.py            Composición raíz MCP (spec 011): servidor stdio `ap-mcp`
 evals/cases.json, evals/run_evals.py
 ```
+Solo las composiciones raíz (`app/cli.py`, `app/mcp_server.py`) instancian adapters.
 Los `__init__.py` de `app/`, `app/adapters/`, `app/agent/` y `evals/` existen y están vacíos.
 
 Límite duro: **≤ 15 archivos de producción no vacíos** bajo `app/` y `evals/`. `test_architecture.py`
@@ -58,10 +60,11 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
 | `app.application` | `app.domain`, stdlib (`hashlib`, `json`, `contextlib`, `uuid`…) | `sqlite3`, `psycopg`, `pydantic`, `anthropic`, `app.agent`, `app.adapters`, `app.cli` |
 | `app.agent` | `app.application`, `app.domain`, `pydantic`, stdlib | `sqlite3`, `psycopg`, `anthropic`, `app.adapters`, `app.cli` |
 | `app.adapters` | todo lo anterior + `sqlite3`, `anthropic` | `app.cli` |
-| `app.cli`, `evals` | todo | — |
+| `app.cli`, `app.mcp_server`, `evals` | todo | — |
 
 `adapters/llm_client.py` implementa el puerto `LLMClient` definido en `agent/orchestrator.py`;
-`app.agent` jamás importa `app.adapters`.
+`app.agent` jamás importa `app.adapters`. El paquete `mcp` solo se importa en `app/mcp_server.py` y,
+desde spec 012, en `app/adapters/mcp_client.py`.
 
 ## 3. Reglas de dinero
 - Todo monto es `int` en centavos (`amount_cents`). **Prohibido `float`** en `domain`, `application` y
@@ -155,6 +158,18 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
     `biller_enrollments` cuyo nº de cliente coincide con el de la factura. Las adhesiones las crea
     **solo el owner por CLI** (`enroll`): ninguna tool, MCP, chat ni canal puede crearlas ni
     modificarlas.
+12. **Catálogo MCP** (spec 011). Es cerrado, con transporte solo stdio. Agregar una tool es un cambio
+    de constitución. Ninguna recibe montos, destinos, claves, estados ni rutas libres, y ninguna
+    devuelve texto del documento:
+
+| Tool MCP | Input | Efecto |
+|---|---|---|
+| `ingest_invoice_pdf` | `document_ref` (nombre de archivo dentro del inbox) | ingesta (spec 008) |
+| `list_invoices` | `view`, `limit` | lectura |
+| `get_invoice_status` | `invoice_id` | lectura |
+| `get_cash_balance` | — | lectura |
+| `pay_invoice` | `invoice_id` | un run de reconciliación; el core decide si paga |
+| `get_audit_trail` | `invoice_id` | lectura, enmascarada |
 
 ## 7. Reglas del agente (fail-closed)
 1. Presupuesto: máximo 10 tool calls por run. La misma llamada idéntica (nombre + input canónico) más de
@@ -196,7 +211,8 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
 
 ## 9. Stack y dependencias (lista cerrada)
 - Python ≥ 3.12 (`.python-version`), entorno y lockfile gestionados con `uv`.
-- Runtime (`[project].dependencies`): `pydantic>=2.7,<3`, `anthropic`.
+- Runtime (`[project].dependencies`): `pydantic>=2.7,<3`, `anthropic` y, desde spec 011,
+  `mcp>=2.3,<3` (SDK oficial; se aceptan sus dependencias transitivas).
 - Dev (`[dependency-groups].dev`): `pytest`, `ruff`, `mypy`.
 - Build backend: `uv_build`, configurado con `module-name = "app"` y `module-root = ""`.
 - Nada más (ni ORMs, ni LangChain, ni frameworks de agentes, ni `import-linter`).
@@ -267,7 +283,7 @@ monedas, tools).
 | 008 | Ingesta de facturas PDF (B2B) | §4.5, §5.7, §6.10, §7.8 (incluidas en esta versión) |
 | 009 | Saldo de la cuenta operativa y `INSUFFICIENT_FUNDS` | §3, §4.8 (incluidas en esta versión) |
 | 010 | Facturas de servicios de Argentina (ARS, empresas adheridas, vencimientos) | §3, §6.1, §6.6, §6.10, §6.11 (incluidas en esta versión) |
-| 011 | Servidor MCP `ap-mcp` (SDK oficial `mcp`) | §2, §9 |
+| 011 | Servidor MCP `ap-mcp` (SDK oficial `mcp`) | §2, §6.12, §9 y ampliación aditiva de `test_architecture.py` (incluidas en esta versión) |
 | 012 | Asistente conversacional (cliente MCP, budgets de chat) | §2, §6, §7 |
 | 013 | Web responsive + PWA | §2 |
 | 014 | Bot de Telegram (allowlist de `chat_id`) | §2 |
