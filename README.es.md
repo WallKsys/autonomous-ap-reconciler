@@ -168,6 +168,9 @@ cada tool call con su input, su output y el razonamiento del modelo, reconstruid
 - [`docs/evals/anthropic/`](docs/evals/anthropic/README.md): el modelo real por la API paga, con tool
   use nativo (el adaptador de producción de punta a punta).
 
+Un dashboard interactivo sobre los mismos registros compara los backends y permite recorrer la traza de
+cada run: [AP reconciler evals](https://claude.ai/artifact/ESDPjcLTgumhE8FYzfNn1v).
+
 ```bash
 uv run python -m evals.run_evals --llm claude-code --record docs/evals/claude-code   # refrescar un registro
 ```

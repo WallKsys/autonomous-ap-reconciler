@@ -163,6 +163,9 @@ with its input, output and the model's reasoning, rebuilt from that case's datab
 - [`docs/evals/anthropic/`](docs/evals/anthropic/README.md): the real model through the paid API, with
   native tool use (the production adapter end to end).
 
+An interactive dashboard over the same records compares the backends and lets you browse every run's
+trace: [AP reconciler evals](https://claude.ai/artifact/ESDPjcLTgumhE8FYzfNn1v).
+
 ```bash
 uv run python -m evals.run_evals --llm claude-code --record docs/evals/claude-code   # refresh a record
 ```
