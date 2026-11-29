@@ -17,9 +17,9 @@ la empresa real a cuenta del cliente real; nunca puede desviar el dinero a otro 
 ## Archivos
 | Acción | Ruta |
 |---|---|
-| Modificar | `app/domain.py` (`InvoiceKind`, `UtilityBill`, `Enrollment`, `decide_utility`, `resolve_enrollment`, `billing_date`, `is_valid_cuit`, constantes, reason codes) |
-| Modificar | `app/application.py` (despacho por tipo en `_evaluate`, monto pagable, ingesta de servicios, `enroll`) |
-| Modificar | `app/adapters/schema.sql`, `seed.sql`, `sqlite_repo.py` |
+| Modificar | `app/domain.py` (`InvoiceKind`, `UtilityBill`, `Enrollment`, `decide_utility`, `resolve_enrollment`, `billing_date`, `is_valid_cuit`, constantes, reason codes, validación de `available_cents`) |
+| Modificar | `app/application.py` (despacho por tipo en `_evaluate`, monto pagable, ingesta de servicios, `enroll`, numeración de intentos fallidos) |
+| Modificar | `app/adapters/schema.sql`, `seed.sql`, `sqlite_repo.py` (incluye `SEED_TIMESTAMP`) |
 | Modificar | `app/adapters/llm_client.py` (campos nuevos del schema de extracción, parseo de servicios en el fake, fakes de LLM para facturas sin OC) |
 | Modificar | `app/agent/tools.py` (regex de destino, salidas de servicios, enmascarado del nº de cliente) |
 | Modificar | `app/agent/prompts.py`, `app/cli.py` (`enroll`), `evals/cases.json`, `evals/run_evals.py` |
@@ -204,6 +204,54 @@ Sin archivos de producción nuevos, sin tools nuevas (el catálogo sigue con 7) 
 | 14 | `test_billing_date_offset` (`2026-01-16T02:00Z` → 2026-01-15; naive → `ValueError`) | — |
 | 15 | `test_payments_destination_check_constraint` (ambos NULL o ambos no NULL → `IntegrityError`) | `safety` |
 | 16 | `test_cli_enroll_and_audit_masked` | — |
+| 17 | `test_load_seed_is_deterministic` (ver el agregado de abajo) | — |
+| 18 | `test_decide_validates_available_cents_before_early_returns` (ver el agregado de abajo) | `safety` |
+| 19 | `test_concurrent_extraction_failures_number_attempts_in_tx` (ver el agregado de abajo) | `safety` |
+
+## Agregado: pendientes de la revisión del 009
+Tres defectos menores que quedaron fuera del 009. Ninguno permite pagar de más, pero cada uno rompe
+una regla de la constitución o puede hacer fallar una operación.
+
+### A. `load_seed` sin reloj del sistema (§4.7)
+- Hoy `load_seed` usa `datetime.now(UTC)` para `operating_accounts.created_at`, así que dos DB
+  sembradas en momentos distintos no quedan iguales.
+- `sqlite_repo.py` define `SEED_TIMESTAMP: Final = "2026-01-01T00:00:00+00:00"`, el mismo instante que
+  ya usan las filas de `seed.sql`, y `load_seed` lo usa para todas las cuentas operativas (también la
+  de ARS de este slice). `load_seed` no lee el reloj, y su firma y sus llamadores no cambian.
+- **Test 17**: dos DB en memoria sembradas por separado, con un `time.sleep` corto entre ambas, dan
+  el mismo `"\n".join(conn.iterdump())`, y todas las filas de `operating_accounts` tienen
+  `created_at == SEED_TIMESTAMP`.
+
+### B. `decide()` y `decide_utility()` validan `available_cents` primero
+- Hoy `decide()` valida `available_cents` después de los returns tempranos (`ALREADY_PAID`,
+  `INVOICE_NOT_PAYABLE`), así que un valor inválido pasa sin error sobre una factura pagada.
+- La validación (negativo, `bool` o no entero → `ValueError`) pasa a ser **lo primero** que hacen las
+  dos funciones. En `decide()` sigue aceptando `None`; en `decide_utility()` el parámetro es
+  obligatorio y `None` también es inválido.
+- **Test 18**: para cada función, con una factura `PAID` y con una `RECEIVED`, `available_cents` igual
+  a `-1`, `True` o `1.5` → `ValueError`. Con valores válidos, las decisiones de los tests 1 a 4 del 009
+  no cambian.
+
+### C. Numeración de intentos fallidos dentro de la transacción
+- Hoy `ingest_document` calcula `INT-<sha256[:16]>-F<n>` con la lista de intentos leída **antes** de
+  llamar al extractor. Dos fallas simultáneas del mismo archivo calculan el mismo `n`, y la segunda
+  revienta por PK.
+- Cuando el extractor falla, el registro del intento se hace en una única transacción
+  `BEGIN IMMEDIATE` que, en este orden:
+  1. relee el intake final por `sha256`; si existe, lo devuelve con `replayed=true`, sin filas nuevas;
+  2. relee los intentos fallidos; si ya son `MAX_EXTRACTION_ATTEMPTS`, devuelve el último con
+     `replayed=true`, sin filas nuevas;
+  3. si no, inserta el intento con `n = cantidad releída + 1`.
+
+  El tope de 3 intentos fallidos por archivo (§5.7) sigue valiendo bajo concurrencia.
+- **Test 19**: DB en archivo temporal y dos hilos, cada uno con su propia conexión y su servicio, que
+  ingieren el mismo PDF con un extractor que espera en un `threading.Barrier(2, timeout=5)` antes de
+  lanzar `RuntimeError`. La barrera garantiza que los dos hicieron la lectura inicial antes de que
+  alguno escriba.
+  - Sin intentos previos: ningún hilo lanza excepción, quedan exactamente `F1` y `F2`, y los dos
+    recibos tienen `replayed=false`.
+  - Con 2 intentos previos: queda exactamente un `F3` nuevo, el otro recibo es `F3` con
+    `replayed=true` y el total de intentos fallidos es 3.
 
 ## Verificación
 ```bash
@@ -221,3 +269,5 @@ Opcional, fuera de CI y nunca versionado: `enroll` de tus empresas reales en una
 - Que todo sea aritmética entera.
 - Que el nº de cliente nunca salga en claro.
 - Que B2B quede bit a bit igual.
+- Agregado: que `load_seed` no lea el reloj, que la validación de `available_cents` vaya primero y
+  que la numeración de intentos fallidos se decida dentro de la transacción.
