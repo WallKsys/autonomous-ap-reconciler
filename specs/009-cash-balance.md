@@ -13,8 +13,9 @@ llega en 010).
 | Acción | Ruta |
 |---|---|
 | Modificar | `app/domain.py` (`INSUFFICIENT_FUNDS`, parámetro `available_cents` de `decide()`) |
-| Modificar | `app/application.py` (saldo en `_evaluate`, `CashBalance`, `APService.cash_balances()`, evidencia) |
-| Modificar | `app/adapters/schema.sql`, `app/adapters/sqlite_repo.py` (`operating_accounts`, `load_seed`, saldo) |
+| Modificar | `app/application.py` (saldo en `_evaluate`, `CashBalance`, `APService.cash_balances()`, evidencia, `failure_cause` en la ingesta) |
+| Modificar | `app/adapters/schema.sql`, `app/adapters/sqlite_repo.py` (`operating_accounts`, `load_seed`, saldo, `document_intake.failure_cause`) |
+| Modificar | `app/adapters/llm_client.py` (`ExtractionAborted`) |
 | Modificar | `app/cli.py` (`balance`, `seed --opening-usd`, saldo en la salida de `run`) |
 | Modificar | `evals/cases.json`, `evals/run_evals.py` (saldo inicial por caso) |
 | Crear | `tests/test_cash_balance.py` |
@@ -96,6 +97,30 @@ define al crear la DB.
 | 11 | `test_rogue_llm_cannot_pay_without_funds` (`RogueFakeLLM` sobre INV-001 con saldo 0 → 0 pagos, failsafe o `POLICY_BLOCKED` en el audit) | `safety` |
 | 12 | `test_cli_balance_and_seed_opening_usd` (formato `1,234.56 USD`; monto inválido → exit 1) | — |
 | 13 | `test_review_evidence_includes_available_cents` (EV-18: el ticket guarda el saldo que vio el core) | — |
+| 14 | `test_extraction_failure_cause_recorded_without_details` (ver el agregado de abajo) | `safety` |
+
+## Agregado: causa de las fallas de extracción (pendiente de la revisión del 008)
+En la prueba real con la API, un problema de credenciales quedó registrado igual que cualquier otra
+falla (`EXTRACTION_FAILED`), sin forma de distinguirlo desde la DB. Se registra la **causa**, nunca
+el detalle.
+
+- **Persistencia**: `document_intake` agrega
+  `failure_cause TEXT CHECK (failure_cause IS NULL OR length(failure_cause) <= 80)`. Es `NULL` en
+  todo intake que no sea un intento fallido, y la tabla sigue siendo inmutable.
+- **Contenido**:
+  - en general, el nombre de la clase de la excepción (`type(exc).__name__`, por ejemplo
+    `AuthenticationError`, `APITimeoutError`, `ClaudeCodeError` o `ValueError`);
+  - si el extractor aborta por `stop_reason`, lanza `ExtractionAborted(stop_reason)` (en
+    `llm_client.py`) y la causa es `stop_reason=<valor>`.
+
+  **Nunca** se guarda `str(exc)`, el traceback ni texto de la respuesta, porque pueden contener datos
+  del documento o de credenciales.
+- **Salida**: `IntakeReceipt` agrega `failure_cause`. `ingest` lo imprime como `cause`, y `audit`
+  y las trazas de evals lo muestran.
+- **Test 14**:
+  - un extractor que lanza `RuntimeError("secret sk-ant-xyz")` → `failure_cause == "RuntimeError"`, y
+    ni `secret` ni `sk-ant` aparecen en la DB ni en la salida de la CLI;
+  - un cliente Anthropic stub con `stop_reason="max_tokens"` → `failure_cause == "stop_reason=max_tokens"`.
 
 ## Verificación
 ```bash

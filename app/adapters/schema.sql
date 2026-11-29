@@ -86,7 +86,8 @@ CREATE TABLE document_intake (
   extraction    TEXT CHECK (extraction IS NULL OR json_valid(extraction)),
   invoice_id    TEXT UNIQUE REFERENCES invoices (invoice_id),
   tokens        INTEGER NOT NULL CHECK (tokens >= 0),
-  created_at    TEXT NOT NULL
+  created_at    TEXT NOT NULL,
+  failure_cause TEXT CHECK (failure_cause IS NULL OR length(failure_cause) <= 80)
 );
 CREATE UNIQUE INDEX ux_intake_final_sha ON document_intake (sha256)
   WHERE NOT (outcome = 'REJECTED' AND reason_codes = '["EXTRACTION_FAILED"]');
@@ -100,3 +101,15 @@ CREATE TRIGGER payments_no_update BEFORE UPDATE ON payments        BEGIN SELECT 
 CREATE TRIGGER payments_no_delete BEFORE DELETE ON payments        BEGIN SELECT RAISE(ABORT, 'payments is immutable'); END;
 CREATE TRIGGER intake_no_update   BEFORE UPDATE ON document_intake BEGIN SELECT RAISE(ABORT, 'document_intake is immutable'); END;
 CREATE TRIGGER intake_no_delete   BEFORE DELETE ON document_intake BEGIN SELECT RAISE(ABORT, 'document_intake is immutable'); END;
+
+CREATE TABLE operating_accounts (
+  currency              TEXT PRIMARY KEY CHECK (length(currency) = 3),
+  opening_balance_cents INTEGER NOT NULL CHECK (opening_balance_cents >= 0),
+  created_at            TEXT NOT NULL
+);
+
+CREATE TRIGGER operating_accounts_no_update BEFORE UPDATE ON operating_accounts
+BEGIN SELECT RAISE(ABORT, 'operating_accounts is immutable'); END;
+
+CREATE TRIGGER operating_accounts_no_delete BEFORE DELETE ON operating_accounts
+BEGIN SELECT RAISE(ABORT, 'operating_accounts is immutable'); END;

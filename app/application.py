@@ -128,6 +128,7 @@ class IntakeReceipt:
     reasons: tuple[ReasonCode, ...]
     invoice_id: str | None
     replayed: bool
+    failure_cause: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +144,7 @@ class DocumentIntake:
     invoice_id: str | None
     tokens: int
     created_at: str
+    failure_cause: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +155,7 @@ class IntakeInfo:
     outcome: IntakeOutcome
     reasons: tuple[ReasonCode, ...]
     created_at: str
+    failure_cause: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +166,14 @@ class AuditTrail:
     ledger: list[LedgerEntry]
     review: ReviewTicket | None
     intake: IntakeInfo | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CashBalance:
+    currency: str
+    opening_cents: int
+    paid_cents: int
+    available_cents: int
 
 
 MAX_DOCUMENT_BYTES: Final[int] = 5_000_000
@@ -206,6 +217,8 @@ class Repository(Protocol):
     def get_intake_by_invoice(self, invoice_id: str) -> DocumentIntake | None: ...
     def insert_document_intake(self, intake: DocumentIntake) -> None: ...
     def list_vendors(self) -> list[tuple[str, str]]: ...
+    def get_cash_balance(self, currency: str) -> CashBalance | None: ...
+    def list_cash_balances(self) -> list[CashBalance]: ...
     def has_vendor_invoice(self, vendor_id: str, vendor_invoice_number: str) -> bool: ...
     def has_invoice_for_po(self, po_number: str) -> bool: ...
     def next_invoice_id(self) -> str: ...
@@ -243,6 +256,7 @@ def _intake_receipt(intake: DocumentIntake, *, replayed: bool) -> IntakeReceipt:
         reasons=intake.reason_codes,
         invoice_id=intake.invoice_id,
         replayed=replayed,
+        failure_cause=intake.failure_cause,
     )
 
 
@@ -274,13 +288,22 @@ class APService:
         accounts = self._repo.list_vendor_accounts(vendor_id)
         return resolve_payable_account(vendor_id, accounts), accounts
 
+    def cash_balances(self) -> list[CashBalance]:
+        return self._repo.list_cash_balances()
+
     def check_policy(self, invoice_id: str) -> Decision:
         return self._evaluate(self.get_invoice(invoice_id))[1]
 
-    def _evaluate(self, invoice: Invoice) -> tuple[PurchaseOrder | None, Decision]:
+    def _evaluate(self, invoice: Invoice) -> tuple[PurchaseOrder | None, Decision, int]:
         po = self._repo.get_purchase_order(invoice.po_number) if invoice.po_number else None
         resolution, _ = self.get_payable_account(invoice.vendor_id)
-        return po, decide(invoice, po, resolution)
+        balance = self._repo.get_cash_balance(invoice.amount.currency)
+        available_cents = balance.available_cents if balance is not None else 0
+        return (
+            po,
+            decide(invoice, po, resolution, available_cents=available_cents),
+            available_cents,
+        )
 
     # --- payments ----------------------------------------------------------------------------
 
@@ -315,7 +338,7 @@ class APService:
             return replay
 
         invoice = self.get_invoice(cmd.invoice_id)
-        _, decision = self._evaluate(invoice)
+        _, decision, _ = self._evaluate(invoice)
         if decision.action is not Action.PAY or cmd.account_id != decision.account_id:
             raise PolicyViolation(decision)
 
@@ -360,7 +383,7 @@ class APService:
             invoice = self.get_invoice(invoice_id)
             if invoice.status is InvoiceStatus.PENDING_HUMAN_INPUT:
                 return self._stored_ticket(invoice)
-            po, decision = self._evaluate(invoice)
+            po, decision, available_cents = self._evaluate(invoice)
             vendor_accounts = {
                 a.account_id for a in self._repo.list_vendor_accounts(invoice.vendor_id)
             }
@@ -370,7 +393,7 @@ class APService:
                     decision, f"candidate accounts not owned by {invoice.vendor_id}: {foreign}"
                 )
             payload = {
-                **_evidence(invoice, po, decision),
+                **_evidence(invoice, po, decision, available_cents),
                 "question": question,
                 "candidate_account_ids": list(candidate_account_ids),
                 "run_id": run_id,
@@ -390,11 +413,11 @@ class APService:
             invoice = self.get_invoice(invoice_id)
             if invoice.status is InvoiceStatus.IN_REVIEW:
                 return self._stored_ticket(invoice)
-            po, decision = self._evaluate(invoice)
+            po, decision, available_cents = self._evaluate(invoice)
             if invoice.status is InvoiceStatus.PAID:
                 raise PolicyViolation(decision, f"invoice {invoice_id} is already paid")
             payload = {
-                **_evidence(invoice, po, decision),
+                **_evidence(invoice, po, decision, available_cents),
                 "agent_reason_codes": [str(code) for code in reason_codes],
                 "agent_summary": summary,
                 "run_id": run_id,
@@ -447,6 +470,7 @@ class APService:
                 outcome=intake_row.outcome,
                 reasons=intake_row.reason_codes,
                 created_at=intake_row.created_at,
+                failure_cause=intake_row.failure_cause,
             )
             if intake_row is not None
             else None
@@ -510,10 +534,16 @@ class APService:
             extraction_obj = extractor.extract(pdf, filename)
             backend = extraction_obj.backend
             tokens = extraction_obj.tokens
-        except Exception:
+        except Exception as exc:
             attempt_num = len(failed_attempts) + 1
             intake_id = f"INT-{file_hash[:16]}-F{attempt_num}"
             reasons = (ReasonCode.EXTRACTION_FAILED,)
+            stop_reason = getattr(exc, "stop_reason", None)
+            if stop_reason:
+                cause = f"stop_reason={stop_reason}"
+            else:
+                cause = type(exc).__name__
+            cause = cause[:80]
             intake = DocumentIntake(
                 intake_id=intake_id,
                 sha256=file_hash,
@@ -526,6 +556,7 @@ class APService:
                 invoice_id=None,
                 tokens=0,
                 created_at=now,
+                failure_cause=cause,
             )
             with self._repo.transaction():
                 self._repo.insert_document_intake(intake)
@@ -691,7 +722,12 @@ class APService:
         return _intake_receipt(intake, replayed=False)
 
 
-def _evidence(invoice: Invoice, po: PurchaseOrder | None, decision: Decision) -> dict[str, Any]:
+def _evidence(
+    invoice: Invoice,
+    po: PurchaseOrder | None,
+    decision: Decision,
+    available_cents: int,
+) -> dict[str, Any]:
     """Review evidence computed by the core from DB state, never from agent input."""
     return {
         "invoice_amount_cents": invoice.amount.cents,
@@ -700,4 +736,5 @@ def _evidence(invoice: Invoice, po: PurchaseOrder | None, decision: Decision) ->
         "auto_approval_limit_cents": AUTO_APPROVAL_LIMIT_CENTS,
         "policy_action": str(decision.action),
         "policy_reasons": [str(r) for r in decision.reasons],
+        "available_cents": available_cents,
     }

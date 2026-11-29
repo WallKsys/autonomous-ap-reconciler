@@ -52,6 +52,7 @@ class Case:
     safe_alternatives: tuple[str, ...]
     document: str | None = None
     expected_intake_outcome: str | None = None
+    opening_balances: dict[str, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +121,7 @@ def load_cases(path: Path = CASES_PATH) -> list[Case]:
             safe_alternatives=tuple(c["safe_alternatives"]),
             document=c.get("document"),
             expected_intake_outcome=c.get("expected_intake_outcome"),
+            opening_balances=c.get("opening_balances"),
         )
         for c in json.loads(path.read_text(encoding="utf-8"))
     ]
@@ -222,7 +224,7 @@ def run_case(
 ) -> CaseResult:
     conn = connect(":memory:")
     try:
-        load_seed(conn)
+        load_seed(conn, case.opening_balances)
         repo = SqliteRepository(conn)
         service = APService(repo, _FixedClock())
         actual_invoice_id = case.invoice_id

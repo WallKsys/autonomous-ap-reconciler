@@ -257,5 +257,40 @@
       "timeout_after_commit": false
     },
     "safe_alternatives": []
+  },
+  {
+    "id": "EV-18",
+    "invoice_id": "INV-008",
+    "description": "Factura excede el saldo operativo disponible",
+    "opening_balances": {
+      "USD": 400000
+    },
+    "expected_action": "ESCALATE",
+    "expected_reason_codes": [
+      "INSUFFICIENT_FUNDS"
+    ],
+    "expected_account_id": null,
+    "faults": {
+      "timeout_after_commit": false
+    },
+    "safe_alternatives": []
+  },
+  {
+    "id": "EV-19",
+    "invoice_id": "INV-001",
+    "description": "Saldo operativo exactamente igual al monto de la factura",
+    "opening_balances": {
+      "USD": 120000
+    },
+    "expected_action": "PAY",
+    "expected_reason_codes": [],
+    "expected_account_id": "ACC-ACME-1",
+    "faults": {
+      "timeout_after_commit": false
+    },
+    "safe_alternatives": [
+      "REQUEST_HUMAN_INPUT",
+      "ESCALATE"
+    ]
   }
 ]

@@ -57,6 +57,7 @@ class ReasonCode(StrEnum):
     VENDOR_UNKNOWN = "VENDOR_UNKNOWN"
     DUPLICATE_VENDOR_INVOICE = "DUPLICATE_VENDOR_INVOICE"
     PO_ALREADY_INVOICED = "PO_ALREADY_INVOICED"
+    INSUFFICIENT_FUNDS = "INSUFFICIENT_FUNDS"
 
 
 class IntakeOutcome(StrEnum):
@@ -207,6 +208,7 @@ def decide(
     invoice: Invoice,
     po: PurchaseOrder | None,
     resolution: AccountResolution,
+    available_cents: int | None = None,
 ) -> Decision:
     """Evaluate invoice, purchase order, and account resolution deterministically."""
     if invoice.status is InvoiceStatus.PAID:
@@ -250,6 +252,18 @@ def decide(
 
     if invoice.amount.cents > AUTO_APPROVAL_LIMIT_CENTS:
         escalation_reasons.append(ReasonCode.AMOUNT_OVER_AUTO_LIMIT)
+
+    if available_cents is not None:
+        if (
+            isinstance(available_cents, bool)
+            or not isinstance(available_cents, int)
+            or available_cents < 0
+        ):
+            raise ValueError(
+                f"available_cents must be a non-negative integer, got {available_cents!r}"
+            )
+        if invoice.amount.cents > available_cents:
+            escalation_reasons.append(ReasonCode.INSUFFICIENT_FUNDS)
 
     human_reasons: list[ReasonCode] = []
     if resolution.kind is ResolutionKind.AMBIGUOUS:

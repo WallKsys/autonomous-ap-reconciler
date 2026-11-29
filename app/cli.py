@@ -23,7 +23,7 @@ from app.adapters.sqlite_repo import SqliteRepository, connect, load_seed
 from app.agent.orchestrator import MAX_RUN_TOKENS, LLMClient, RunResult, run_agent
 from app.agent.tools import FaultPlan, ToolGateway
 from app.application import APService, AuditTrail, NotFound
-from app.domain import InvoiceStatus
+from app.domain import InvoiceStatus, parse_amount_cents
 
 EXIT_OK, EXIT_ERROR, EXIT_NOT_FOUND = 0, 1, 2
 OUTPUT_PREVIEW = 120
@@ -92,7 +92,13 @@ def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="app.cli", description="Autonomous AP reconciler")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     sub.add_parser("init-db", parents=[common], help="initialize the database schema")
-    sub.add_parser("seed", parents=[common], help="load the demo scenarios")
+    seed = sub.add_parser("seed", parents=[common], help="load the demo scenarios")
+    seed.add_argument(
+        "--opening-usd",
+        default=None,
+        help="opening balance in USD for demo accounts (e.g. 10000.00)",
+    )
+    sub.add_parser("balance", parents=[common], help="show operating account balances")
     ingest = sub.add_parser("ingest", parents=[common], help="ingest an invoice PDF")
     ingest.add_argument("pdf", help="path to PDF file")
     ingest.add_argument(
@@ -150,6 +156,8 @@ def _cmd_ingest(service: APService, args: argparse.Namespace) -> int:
     print(f"intake {receipt.intake_id}")
     print(f"  outcome   : {receipt.outcome}")
     print(f"  reasons   : {reasons_str}")
+    if receipt.failure_cause is not None:
+        print(f"  cause     : {receipt.failure_cause}")
     print(f"  invoice_id: {receipt.invoice_id or '-'}")
     print(f"  replayed  : {'yes' if receipt.replayed else 'no'}")
 
@@ -164,7 +172,11 @@ def _cmd_ingest(service: APService, args: argparse.Namespace) -> int:
                 service,
                 max_run_tokens=args.max_run_tokens,
             )
-            _print_run_result(result, args.llm, args.max_run_tokens)
+            bal = next(
+                (b for b in service.cash_balances() if b.currency == inv.amount.currency), None
+            )
+            bal_str = format_money(bal.available_cents, inv.amount.currency) if bal else None
+            _print_run_result(result, args.llm, args.max_run_tokens, None, bal_str)
 
     return EXIT_OK
 
@@ -174,6 +186,7 @@ def _print_run_result(
     backend: str,
     max_tokens: int,
     question: str | None = None,
+    balance_after: str | None = None,
 ) -> None:
     print(f"run {result.run_id} on {result.invoice_id}")
     print(f"  backend      : {backend} ({BACKENDS[backend]})")
@@ -182,13 +195,15 @@ def _print_run_result(
     print(f"  failsafe     : {result.failsafe_cause or 'no'}")
     print(f"  steps        : {result.steps}")
     print(f"  tokens       : {result.tokens} (budget {max_tokens})")
+    if balance_after is not None:
+        print(f"  balance after: {balance_after}")
     if question is not None:
         print(f"  question     : {question}")
 
 
 def _cmd_run(service: APService, args: argparse.Namespace) -> int:
     llm = build_llm(args.llm)
-    service.get_invoice(args.invoice_id)
+    inv = service.get_invoice(args.invoice_id)
     faults = FaultPlan(frozenset({args.invoice_id})) if args.simulate_timeout else None
     result = run_agent(
         args.invoice_id,
@@ -203,7 +218,20 @@ def _cmd_run(service: APService, args: argparse.Namespace) -> int:
         if review is not None and "question" in review.payload
         else None
     )
-    _print_run_result(result, args.llm, args.max_run_tokens, question)
+    bal = next((b for b in service.cash_balances() if b.currency == inv.amount.currency), None)
+    bal_str = format_money(bal.available_cents, inv.amount.currency) if bal else None
+    _print_run_result(result, args.llm, args.max_run_tokens, question, bal_str)
+    return EXIT_OK
+
+
+def _cmd_balance(service: APService) -> int:
+    for b in service.cash_balances():
+        print(
+            f"{b.currency}  "
+            f"opening: {format_money(b.opening_cents, b.currency)}  "
+            f"paid: {format_money(b.paid_cents, b.currency)}  "
+            f"available: {format_money(b.available_cents, b.currency)}"
+        )
     return EXIT_OK
 
 
@@ -231,6 +259,7 @@ def trail_json(trail: AuditTrail) -> dict[str, Any]:
                 "outcome": str(intake.outcome),
                 "reasons": [str(r) for r in intake.reasons],
                 "created_at": intake.created_at,
+                "failure_cause": intake.failure_cause,
             }
             if intake is not None
             else None
@@ -304,9 +333,11 @@ def _cmd_audit(service: APService, args: argparse.Namespace) -> int:
     )
     if trail.intake is not None:
         it = trail.intake
-        print(
-            f"  origin        : {it.filename} ({it.sha256[:12]}) via {it.backend} -> {it.outcome}"
-        )
+        origin_info = f"{it.filename} ({it.sha256[:12]}) via {it.backend} -> {it.outcome}"
+        origin_str = f"  origin        : {origin_info}"
+        if it.failure_cause is not None:
+            origin_str += f" (cause: {it.failure_cause})"
+        print(origin_str)
     print(f"  review_reason : {inv['review_reason'] or '-'}")
     payload = inv["review_payload"]
     print(f"  review_payload: {json.dumps(payload, sort_keys=True) if payload else '-'}")
@@ -349,10 +380,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"schema ready at {args.db}")
             return EXIT_OK
         if args.command == "seed":
-            load_seed(conn)
+            opening = None
+            if args.opening_usd is not None:
+                try:
+                    cents = parse_amount_cents(args.opening_usd)
+                except ValueError as exc:
+                    print(f"error: invalid --opening-usd: {exc}", file=sys.stderr)
+                    return EXIT_ERROR
+                opening = {"USD": cents}
+            load_seed(conn, opening)
             print(f"demo scenarios loaded into {args.db}")
             return EXIT_OK
         service = APService(SqliteRepository(conn), SystemClock())
+        if args.command == "balance":
+            return _cmd_balance(service)
         if args.command == "ingest":
             return _cmd_ingest(service, args)
         if args.command == "run":

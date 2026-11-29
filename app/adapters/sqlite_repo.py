@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from importlib import resources
-from typing import Any
+from typing import Any, Final
 
 from app.application import (
     ApplicationError,
     AuditEntry,
+    CashBalance,
     DocumentIntake,
     DuplicateRecord,
     LedgerEntry,
@@ -42,9 +44,23 @@ def connect(path: str) -> sqlite3.Connection:
     return conn
 
 
-def load_seed(conn: sqlite3.Connection) -> None:
+DEMO_OPENING_BALANCES: Final[dict[str, int]] = {"USD": 2_000_000}
+
+
+def load_seed(
+    conn: sqlite3.Connection,
+    opening_balances: Mapping[str, int] | None = None,
+) -> None:
     seed = resources.files("app.adapters").joinpath("seed.sql").read_text(encoding="utf-8")
     conn.executescript(seed)
+    balances = opening_balances if opening_balances is not None else DEMO_OPENING_BALANCES
+    now = datetime.now(UTC).isoformat()
+    for currency, opening_cents in balances.items():
+        conn.execute(
+            "INSERT INTO operating_accounts (currency, opening_balance_cents, created_at) "
+            "VALUES (?, ?, ?)",
+            (currency, opening_cents, now),
+        )
 
 
 def _dumps(value: dict[str, Any]) -> str:
@@ -125,6 +141,16 @@ def _intake(row: sqlite3.Row) -> DocumentIntake:
         invoice_id=row["invoice_id"],
         tokens=row["tokens"],
         created_at=row["created_at"],
+        failure_cause=row["failure_cause"],
+    )
+
+
+def _cash_balance(row: sqlite3.Row) -> CashBalance:
+    return CashBalance(
+        currency=str(row["currency"]),
+        opening_cents=int(row["opening_balance_cents"]),
+        paid_cents=int(row["paid_cents"]),
+        available_cents=int(row["available_cents"]),
     )
 
 
@@ -319,7 +345,7 @@ class SqliteRepository:
     def get_final_intake_by_hash(self, sha256: str) -> DocumentIntake | None:
         row = self._conn.execute(
             "SELECT intake_id, sha256, filename, size_bytes, backend, outcome, "
-            "reason_codes, extraction, invoice_id, tokens, created_at "
+            "reason_codes, extraction, invoice_id, tokens, created_at, failure_cause "
             "FROM document_intake WHERE sha256 = ? "
             "AND NOT (outcome = 'REJECTED' AND reason_codes = '[\"EXTRACTION_FAILED\"]')",
             (sha256,),
@@ -329,7 +355,7 @@ class SqliteRepository:
     def list_failed_attempts(self, sha256: str) -> list[DocumentIntake]:
         rows = self._conn.execute(
             "SELECT intake_id, sha256, filename, size_bytes, backend, outcome, "
-            "reason_codes, extraction, invoice_id, tokens, created_at "
+            "reason_codes, extraction, invoice_id, tokens, created_at, failure_cause "
             "FROM document_intake WHERE sha256 = ? "
             "AND outcome = 'REJECTED' AND reason_codes = '[\"EXTRACTION_FAILED\"]' "
             "ORDER BY created_at, intake_id",
@@ -340,7 +366,7 @@ class SqliteRepository:
     def get_intake_by_invoice(self, invoice_id: str) -> DocumentIntake | None:
         row = self._conn.execute(
             "SELECT intake_id, sha256, filename, size_bytes, backend, outcome, "
-            "reason_codes, extraction, invoice_id, tokens, created_at "
+            "reason_codes, extraction, invoice_id, tokens, created_at, failure_cause "
             "FROM document_intake WHERE invoice_id = ?",
             (invoice_id,),
         ).fetchone()
@@ -350,8 +376,8 @@ class SqliteRepository:
         try:
             self._conn.execute(
                 "INSERT INTO document_intake (intake_id, sha256, filename, size_bytes, backend, "
-                "outcome, reason_codes, extraction, invoice_id, tokens, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "outcome, reason_codes, extraction, invoice_id, tokens, created_at, failure_cause) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     intake.intake_id,
                     intake.sha256,
@@ -364,6 +390,7 @@ class SqliteRepository:
                     intake.invoice_id,
                     intake.tokens,
                     intake.created_at,
+                    intake.failure_cause,
                 ),
             )
         except sqlite3.IntegrityError as exc:
@@ -374,6 +401,33 @@ class SqliteRepository:
             "SELECT vendor_id, legal_name FROM vendors ORDER BY vendor_id"
         ).fetchall()
         return [(str(r["vendor_id"]), str(r["legal_name"])) for r in rows]
+
+    def get_cash_balance(self, currency: str) -> CashBalance | None:
+        row = self._conn.execute(
+            "SELECT oa.currency, oa.opening_balance_cents, "
+            "COALESCE(SUM(le.amount_cents), 0) AS paid_cents, "
+            "oa.opening_balance_cents - COALESCE(SUM(le.amount_cents), 0) AS available_cents "
+            "FROM operating_accounts oa "
+            "LEFT JOIN ledger_entries le "
+            "ON le.currency = oa.currency AND le.account_code = 'CASH' AND le.direction = 'CREDIT' "
+            "WHERE oa.currency = ? "
+            "GROUP BY oa.currency, oa.opening_balance_cents",
+            (currency,),
+        ).fetchone()
+        return _cash_balance(row) if row else None
+
+    def list_cash_balances(self) -> list[CashBalance]:
+        rows = self._conn.execute(
+            "SELECT oa.currency, oa.opening_balance_cents, "
+            "COALESCE(SUM(le.amount_cents), 0) AS paid_cents, "
+            "oa.opening_balance_cents - COALESCE(SUM(le.amount_cents), 0) AS available_cents "
+            "FROM operating_accounts oa "
+            "LEFT JOIN ledger_entries le "
+            "ON le.currency = oa.currency AND le.account_code = 'CASH' AND le.direction = 'CREDIT' "
+            "GROUP BY oa.currency, oa.opening_balance_cents "
+            "ORDER BY oa.currency",
+        ).fetchall()
+        return [_cash_balance(r) for r in rows]
 
     def has_vendor_invoice(self, vendor_id: str, vendor_invoice_number: str) -> bool:
         row = self._conn.execute(

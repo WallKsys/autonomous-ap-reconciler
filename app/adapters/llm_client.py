@@ -104,6 +104,14 @@ class ClaudeCodeError(RuntimeError):
     """The local `claude` CLI failed; the orchestrator turns it into the fail-safe."""
 
 
+class ExtractionAborted(ValueError):
+    """Raised when Anthropic extraction stops with an unexpected stop_reason."""
+
+    def __init__(self, stop_reason: str) -> None:
+        super().__init__(f"stop_reason={stop_reason}")
+        self.stop_reason = stop_reason
+
+
 def _run_claude(
     argv: list[str], stdin: str, env: dict[str, str], cwd: str, timeout: float
 ) -> tuple[int, str, str]:
@@ -515,9 +523,7 @@ class AnthropicExtractor:
         }
         response = self._client.messages.create(**request)
         if response.stop_reason != "end_turn":
-            raise ValueError(
-                f"Anthropic extraction aborted with stop_reason={response.stop_reason}"
-            )
+            raise ExtractionAborted(str(response.stop_reason))
 
         text = ""
         for block in response.content:
