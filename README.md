@@ -151,6 +151,26 @@ Every run reports the tokens it used. As a reference, one INV-001 run with `clau
 tokens; the full `anthropic` suite should stay around $1 at Sonnet 5.5 list prices, well under the
 600K-token ceiling. Also set a spend limit on the API key's workspace in the Claude Console.
 
+## Eval records, traceability and observability
+
+Recorded runs live in [`docs/evals/`](docs/evals/), one folder per backend, each with a snapshot
+(table plus Mermaid charts GitHub renders), the JSON report and **one trace per run**: every tool call
+with its input, output and the model's reasoning, rebuilt from that case's database.
+
+- [`docs/evals/fake/`](docs/evals/fake/README.md): offline baseline, including every unsafe attempt
+  of the rogue agent and how the core blocked it.
+- [`docs/evals/claude-code/`](docs/evals/claude-code/README.md): the real model on the local plan.
+
+```bash
+uv run python -m evals.run_evals --llm claude-code --record docs/evals/claude-code   # refresh a record
+```
+
+Traceability is built in: `agent_audit_log` keeps one append-only row per tool call, tied to a
+`run_id`, and `app.cli audit` (or the traces above) replays any decision. For production-grade
+observability, the next steps would be the Claude Console's usage and cost dashboards for the
+`anthropic` backend and OpenTelemetry spans per LLM and tool call exported to a tracing backend. They
+are left out on purpose: the PoC's dependency list is closed (CLAUDE.md §9).
+
 ## Full gate
 
 ```bash

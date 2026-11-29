@@ -12,7 +12,7 @@ El repo debe poder recorrerse en 15 minutos. La compacidad es un requisito, no u
 
 ## 1. Roles y reglas de trabajo
 - **Claude**: planificador y revisor. Autor de `CLAUDE.md` y `specs/`.
-- **Antigravity**: implementador. Ejecuta un slice por vez, en orden `001 → 006`.
+- **Antigravity**: implementador. Ejecuta un slice por vez, en orden `001 → 007`.
 - **Owner humano**: único que aprueba cambios a esta constitución o a criterios de aceptación.
 
 Reglas para el implementador:
@@ -156,6 +156,9 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
    `tool_name`, `tool_input` (JSON sin `reasoning`), `tool_output` (JSON), `reasoning`, `outcome`.
 2. `uv run python -m app.cli audit <invoice_id>` reconstruye la historia completa **solo desde la DB**:
    estado de la factura, cada run con sus pasos, el ticket de revisión y el pago con sus asientos.
+3. `uv run python -m evals.run_evals --llm <backend> --record docs/evals/<backend>` deja evidencia
+   versionable (spec 007): reporte JSON, snapshot markdown con gráficos Mermaid y la traza de cada run
+   reconstruida desde la DB del caso, con el mismo enmascarado del audit.
 
 ## 9. Stack y dependencias (lista cerrada)
 - Python ≥ 3.12 (`.python-version`), entorno y lockfile gestionados con `uv`.

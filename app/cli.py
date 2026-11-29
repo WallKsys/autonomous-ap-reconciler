@@ -137,7 +137,8 @@ def _cmd_run(service: APService, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _trail_json(trail: AuditTrail) -> dict[str, Any]:
+def trail_json(trail: AuditTrail) -> dict[str, Any]:
+    """JSON view of an invoice's full history; shared by `audit --json` and the eval traces."""
     inv = trail.invoice
     review = trail.review
     return {
@@ -209,10 +210,10 @@ def _preview(value: Any) -> str:
 def _cmd_audit(service: APService, args: argparse.Namespace) -> int:
     trail = service.audit_trail(args.invoice_id)
     if args.json:
-        print(json.dumps(_trail_json(trail), indent=2, ensure_ascii=False))
+        print(json.dumps(trail_json(trail), indent=2, ensure_ascii=False))
         return EXIT_OK
 
-    data = _trail_json(trail)
+    data = trail_json(trail)
     inv = data["invoice"]
     print(
         f"Invoice {inv['invoice_id']}  status={inv['status']}  vendor={inv['vendor_id']}  "

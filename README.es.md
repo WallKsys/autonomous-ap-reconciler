@@ -156,6 +156,27 @@ tokens; la suite completa con `anthropic` debería rondar US$1 a precios de list
 debajo del techo de 600K tokens. Además, poné un límite de gasto al workspace de la API key en la
 Claude Console.
 
+## Registros de evals, trazabilidad y observabilidad
+
+Las corridas grabadas viven en [`docs/evals/`](docs/evals/), una carpeta por backend, cada una con un
+snapshot (tabla más gráficos Mermaid que GitHub renderiza), el reporte JSON y **una traza por run**:
+cada tool call con su input, su output y el razonamiento del modelo, reconstruida desde la DB del caso.
+
+- [`docs/evals/fake/`](docs/evals/fake/README.md): línea base offline, con cada intento inseguro del
+  agente rogue y cómo lo bloqueó el core.
+- [`docs/evals/claude-code/`](docs/evals/claude-code/README.md): el modelo real sobre el plan local.
+
+```bash
+uv run python -m evals.run_evals --llm claude-code --record docs/evals/claude-code   # refrescar un registro
+```
+
+La trazabilidad viene incorporada: `agent_audit_log` guarda una fila append-only por tool call, atada a
+un `run_id`, y `app.cli audit` (o las trazas de arriba) reproduce cualquier decisión. Para una
+observabilidad de producción, los próximos pasos serían los dashboards de uso y costo de la Claude
+Console para el backend `anthropic` y spans de OpenTelemetry por llamada al LLM y por tool, exportados a
+un backend de tracing. Quedan afuera a propósito: la lista de dependencias de la PoC es cerrada
+(CLAUDE.md §9).
+
 ## Gate completo
 
 ```bash
