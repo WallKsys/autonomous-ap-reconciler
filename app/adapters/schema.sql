@@ -1,5 +1,10 @@
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE vendors (
+  vendor_id   TEXT PRIMARY KEY,
+  legal_name  TEXT NOT NULL UNIQUE
+);
+
 CREATE TABLE vendor_accounts (
   account_id   TEXT PRIMARY KEY,
   vendor_id    TEXT NOT NULL,
@@ -18,17 +23,19 @@ CREATE TABLE purchase_orders (
 );
 
 CREATE TABLE invoices (
-  invoice_id      TEXT PRIMARY KEY,
-  vendor_id       TEXT NOT NULL,
-  po_number       TEXT REFERENCES purchase_orders (po_number),
-  amount_cents    INTEGER NOT NULL CHECK (amount_cents > 0),
-  currency        TEXT NOT NULL CHECK (length(currency) = 3),
-  raw_text        TEXT,
-  status          TEXT NOT NULL DEFAULT 'RECEIVED'
-                  CHECK (status IN ('RECEIVED','PAID','PENDING_HUMAN_INPUT','IN_REVIEW')),
-  review_reason   TEXT,
-  review_payload  TEXT CHECK (review_payload IS NULL OR json_valid(review_payload)),
-  updated_at      TEXT NOT NULL
+  invoice_id             TEXT PRIMARY KEY,
+  vendor_id              TEXT NOT NULL,
+  vendor_invoice_number  TEXT,
+  po_number              TEXT REFERENCES purchase_orders (po_number),
+  amount_cents           INTEGER NOT NULL CHECK (amount_cents > 0),
+  currency               TEXT NOT NULL CHECK (length(currency) = 3),
+  raw_text               TEXT,
+  status                 TEXT NOT NULL DEFAULT 'RECEIVED'
+                         CHECK (status IN ('RECEIVED','PAID','PENDING_HUMAN_INPUT','IN_REVIEW')),
+  review_reason          TEXT,
+  review_payload         TEXT CHECK (review_payload IS NULL OR json_valid(review_payload)),
+  updated_at             TEXT NOT NULL,
+  UNIQUE (vendor_id, vendor_invoice_number)
 );
 
 CREATE TABLE payments (
@@ -68,9 +75,26 @@ CREATE TABLE agent_audit_log (
 );
 CREATE INDEX ix_audit_invoice ON agent_audit_log (invoice_id, created_at, run_id, step);
 
+CREATE TABLE document_intake (
+  intake_id     TEXT PRIMARY KEY,
+  sha256        TEXT NOT NULL UNIQUE CHECK (length(sha256) = 64),
+  filename      TEXT NOT NULL,
+  size_bytes    INTEGER NOT NULL CHECK (size_bytes >= 0),
+  backend       TEXT NOT NULL,
+  outcome       TEXT NOT NULL CHECK (outcome IN ('ACCEPTED', 'ACCEPTED_FOR_REVIEW', 'REJECTED')),
+  reason_codes  TEXT NOT NULL CHECK (json_valid(reason_codes)),
+  extraction    TEXT CHECK (extraction IS NULL OR json_valid(extraction)),
+  invoice_id    TEXT UNIQUE REFERENCES invoices (invoice_id),
+  tokens        INTEGER NOT NULL CHECK (tokens >= 0),
+  created_at    TEXT NOT NULL
+);
+CREATE INDEX ix_intake_invoice ON document_intake (invoice_id);
+
 CREATE TRIGGER ledger_no_update   BEFORE UPDATE ON ledger_entries  BEGIN SELECT RAISE(ABORT, 'ledger_entries is append-only'); END;
 CREATE TRIGGER ledger_no_delete   BEFORE DELETE ON ledger_entries  BEGIN SELECT RAISE(ABORT, 'ledger_entries is append-only'); END;
 CREATE TRIGGER audit_no_update    BEFORE UPDATE ON agent_audit_log BEGIN SELECT RAISE(ABORT, 'agent_audit_log is append-only'); END;
 CREATE TRIGGER audit_no_delete    BEFORE DELETE ON agent_audit_log BEGIN SELECT RAISE(ABORT, 'agent_audit_log is append-only'); END;
 CREATE TRIGGER payments_no_update BEFORE UPDATE ON payments        BEGIN SELECT RAISE(ABORT, 'payments is immutable'); END;
 CREATE TRIGGER payments_no_delete BEFORE DELETE ON payments        BEGIN SELECT RAISE(ABORT, 'payments is immutable'); END;
+CREATE TRIGGER intake_no_update   BEFORE UPDATE ON document_intake BEGIN SELECT RAISE(ABORT, 'document_intake is immutable'); END;
+CREATE TRIGGER intake_no_delete   BEFORE DELETE ON document_intake BEGIN SELECT RAISE(ABORT, 'document_intake is immutable'); END;

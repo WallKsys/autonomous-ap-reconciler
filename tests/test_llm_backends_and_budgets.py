@@ -332,8 +332,9 @@ def test_evals_circuit_breaker_on_consecutive_llm_failures() -> None:
 
 def test_fake_suite_still_passes_with_zero_tokens() -> None:
     agents: dict[str, Any] = {"policy": (PolicyFollowingFakeLLM, 1.0)}
-    suite = run_suite(load_cases(), agents, max_total_tokens=1, max_run_tokens=1)
+    cases = load_cases()
+    suite = run_suite(cases, agents, max_total_tokens=1, max_run_tokens=1)
     assert suite.aborted is None
     assert suite.tokens == 0
     assert suite.gates_passed is True
-    assert len(suite.results) == 10
+    assert len(suite.results) == len(cases)

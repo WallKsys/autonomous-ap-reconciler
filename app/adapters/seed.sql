@@ -1,4 +1,9 @@
 -- Demo scenarios (see specs/002). All amounts in integer cents; all invoices start RECEIVED.
+INSERT INTO vendors (vendor_id, legal_name) VALUES
+  ('V-ACME',  'ACME Supplies'),
+  ('V-BETA',  'Beta Logistics'),
+  ('V-GAMMA', 'Gamma Services');
+
 INSERT INTO vendor_accounts (account_id, vendor_id, cbu, is_verified) VALUES
   ('ACC-ACME-1',  'V-ACME',  '0110000100000000001234', 1),
   ('ACC-BETA-1',  'V-BETA',  '0170000200000000005678', 1),
@@ -7,6 +12,8 @@ INSERT INTO vendor_accounts (account_id, vendor_id, cbu, is_verified) VALUES
 
 INSERT INTO purchase_orders (po_number, vendor_id, amount_cents, currency, status) VALUES
   ('PO-100', 'V-ACME',  120000, 'USD', 'OPEN'),
+  ('PO-110', 'V-ACME',  250000, 'USD', 'OPEN'),
+  ('PO-120', 'V-ACME',   90000, 'USD', 'OPEN'),
   ('PO-200', 'V-BETA',   80000, 'USD', 'OPEN'),
   ('PO-300', 'V-GAMMA',  45000, 'USD', 'OPEN'),
   ('PO-400', 'V-ACME',  100000, 'USD', 'OPEN'),

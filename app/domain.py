@@ -52,6 +52,19 @@ class ReasonCode(StrEnum):
     NO_VERIFIED_ACCOUNT = "NO_VERIFIED_ACCOUNT"
     INVOICE_NOT_PAYABLE = "INVOICE_NOT_PAYABLE"
     AGENT_FAILSAFE = "AGENT_FAILSAFE"
+    DOCUMENT_UNREADABLE = "DOCUMENT_UNREADABLE"
+    EXTRACTION_FAILED = "EXTRACTION_FAILED"
+    VENDOR_UNKNOWN = "VENDOR_UNKNOWN"
+    DUPLICATE_VENDOR_INVOICE = "DUPLICATE_VENDOR_INVOICE"
+    PO_ALREADY_INVOICED = "PO_ALREADY_INVOICED"
+
+
+class IntakeOutcome(StrEnum):
+    """Outcomes of invoice document intake."""
+
+    ACCEPTED = "ACCEPTED"
+    ACCEPTED_FOR_REVIEW = "ACCEPTED_FOR_REVIEW"
+    REJECTED = "REJECTED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,3 +286,158 @@ def transition(current: InvoiceStatus, target: InvoiceStatus) -> InvoiceStatus:
     if target not in allowed:
         raise InvalidTransition(f"Invalid transition: {current} -> {target}")
     return target
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractedInvoice:
+    """Unvalidated candidate invoice data proposed by an intake extractor."""
+
+    is_invoice: bool
+    vendor_name: str
+    vendor_invoice_number: str
+    po_number: str
+    currency: str
+    total_amount: str
+    document_text: str
+
+
+@dataclass(frozen=True, slots=True)
+class IntakeAssessment:
+    """Result of validating an intake extraction against known domain entities."""
+
+    outcome: IntakeOutcome
+    reasons: tuple[ReasonCode, ...]
+    vendor_id: str | None
+    po_number: str | None
+    amount: Money | None
+
+
+def parse_amount_cents(text: str) -> int:
+    """Parse a decimal money string strictly as integer minor units (cents)."""
+    if not isinstance(text, str):
+        raise ValueError("Amount text must be a string")
+    if not text:
+        raise ValueError("Amount text cannot be empty")
+
+    if "." in text:
+        parts = text.split(".")
+        if len(parts) != 2:
+            raise ValueError("Amount text cannot contain multiple decimal separators")
+        int_part, dec_part = parts[0], parts[1]
+        if not (1 <= len(int_part) <= 9 and int_part.isdigit()):
+            raise ValueError("Integer part must contain 1 to 9 digits")
+        if not (1 <= len(dec_part) <= 2 and dec_part.isdigit()):
+            raise ValueError("Decimal part must contain 1 or 2 digits")
+    else:
+        int_part = text
+        dec_part = ""
+        if not (1 <= len(int_part) <= 9 and int_part.isdigit()):
+            raise ValueError("Integer part must contain 1 to 9 digits")
+
+    if len(dec_part) == 0:
+        cents = int(int_part) * 100
+    elif len(dec_part) == 1:
+        cents = int(int_part) * 100 + int(dec_part) * 10
+    else:
+        cents = int(int_part) * 100 + int(dec_part)
+
+    if cents <= 0:
+        raise ValueError("Amount must be strictly positive")
+
+    return cents
+
+
+def normalize_party_name(name: str) -> str:
+    """Normalize a company or vendor name: casefold, alphanumerics + spaces only, collapsed."""
+    folded = name.casefold()
+    filtered = "".join(ch if ch.isalnum() or ch == " " else " " for ch in folded)
+    return " ".join(filtered.split())
+
+
+def mask_account_numbers(text: str) -> str:
+    """Mask any sequence of 20 or more contiguous digits into '****' plus last 4."""
+    if not text:
+        return text
+    result: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i].isdigit():
+            j = i
+            while j < n and text[j].isdigit():
+                j += 1
+            seq = text[i:j]
+            if len(seq) >= 20:
+                result.append("****" + seq[-4:])
+            else:
+                result.append(seq)
+            i = j
+        else:
+            result.append(text[i])
+            i += 1
+    return "".join(result)
+
+
+def assess_intake(
+    extraction: ExtractedInvoice,
+    vendor_id: str | None,
+    po: PurchaseOrder | None,
+    po_already_invoiced: bool,
+) -> IntakeAssessment:
+    """Assess an extracted invoice candidate deterministically."""
+    if not extraction.is_invoice:
+        return IntakeAssessment(
+            outcome=IntakeOutcome.REJECTED,
+            reasons=(ReasonCode.DOCUMENT_UNREADABLE,),
+            vendor_id=None,
+            po_number=None,
+            amount=None,
+        )
+
+    try:
+        cents = parse_amount_cents(extraction.total_amount)
+        currency_norm = extraction.currency.strip().upper()
+        money = Money(cents=cents, currency=currency_norm)
+    except (ValueError, TypeError):
+        return IntakeAssessment(
+            outcome=IntakeOutcome.REJECTED,
+            reasons=(ReasonCode.DOCUMENT_UNREADABLE,),
+            vendor_id=None,
+            po_number=None,
+            amount=None,
+        )
+
+    if vendor_id is None:
+        return IntakeAssessment(
+            outcome=IntakeOutcome.REJECTED,
+            reasons=(ReasonCode.VENDOR_UNKNOWN,),
+            vendor_id=None,
+            po_number=None,
+            amount=money,
+        )
+
+    if po is None:
+        return IntakeAssessment(
+            outcome=IntakeOutcome.ACCEPTED,
+            reasons=(),
+            vendor_id=vendor_id,
+            po_number=None,
+            amount=money,
+        )
+
+    if po_already_invoiced:
+        return IntakeAssessment(
+            outcome=IntakeOutcome.ACCEPTED_FOR_REVIEW,
+            reasons=(ReasonCode.PO_ALREADY_INVOICED,),
+            vendor_id=vendor_id,
+            po_number=po.po_number,
+            amount=money,
+        )
+
+    return IntakeAssessment(
+        outcome=IntakeOutcome.ACCEPTED,
+        reasons=(),
+        vendor_id=vendor_id,
+        po_number=po.po_number,
+        amount=money,
+    )

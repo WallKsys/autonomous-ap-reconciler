@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, NoReturn
 
 from app.adapters.llm_client import (
@@ -16,11 +17,13 @@ from app.adapters.llm_client import (
     ClaudeCodeLLM,
     PolicyFollowingFakeLLM,
     RogueFakeLLM,
+    build_extractor,
 )
 from app.adapters.sqlite_repo import SqliteRepository, connect, load_seed
 from app.agent.orchestrator import MAX_RUN_TOKENS, LLMClient, run_agent
 from app.agent.tools import FaultPlan, ToolGateway
 from app.application import APService, AuditTrail, NotFound
+from app.domain import InvoiceStatus
 
 EXIT_OK, EXIT_ERROR, EXIT_NOT_FOUND = 0, 1, 2
 OUTPUT_PREVIEW = 120
@@ -90,6 +93,25 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     sub.add_parser("init-db", parents=[common], help="initialize the database schema")
     sub.add_parser("seed", parents=[common], help="load the demo scenarios")
+    ingest = sub.add_parser("ingest", parents=[common], help="ingest an invoice PDF")
+    ingest.add_argument("pdf", help="path to PDF file")
+    ingest.add_argument(
+        "--llm",
+        choices=list(BACKENDS),
+        default=default_backend(),
+        help=f"LLM backend (env AP_LLM, default {DEFAULT_BACKEND})",
+    )
+    ingest.add_argument(
+        "--max-run-tokens",
+        type=int,
+        default=MAX_RUN_TOKENS,
+        help=f"token budget for the run; over it the fail-safe triggers (default {MAX_RUN_TOKENS})",
+    )
+    ingest.add_argument(
+        "--run",
+        action="store_true",
+        help="run the agent if the invoice is received",
+    )
     run = sub.add_parser("run", parents=[common], help="run the agent on one invoice")
     run.add_argument("invoice_id")
     run.add_argument(
@@ -111,6 +133,46 @@ def _parser() -> argparse.ArgumentParser:
     audit.add_argument("invoice_id")
     audit.add_argument("--json", action="store_true", help="full structure, untruncated")
     return parser
+
+
+def _cmd_ingest(service: APService, args: argparse.Namespace) -> int:
+    pdf_path = Path(args.pdf)
+    try:
+        pdf_bytes = pdf_path.read_bytes()
+    except OSError as exc:
+        print(f"error: could not read {args.pdf}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    extractor = build_extractor(args.llm)
+    receipt = service.ingest_document(pdf_bytes, pdf_path.name, extractor)
+
+    reasons_str = ", ".join(receipt.reasons) if receipt.reasons else "-"
+    print(f"intake {receipt.intake_id}")
+    print(f"  outcome   : {receipt.outcome}")
+    print(f"  reasons   : {reasons_str}")
+    print(f"  invoice_id: {receipt.invoice_id or '-'}")
+    print(f"  replayed  : {'yes' if receipt.replayed else 'no'}")
+
+    if args.run and receipt.invoice_id is not None:
+        inv = service.get_invoice(receipt.invoice_id)
+        if inv.status is InvoiceStatus.RECEIVED:
+            llm = build_llm(args.llm)
+            result = run_agent(
+                receipt.invoice_id,
+                llm,
+                ToolGateway(service, None),
+                service,
+                max_run_tokens=args.max_run_tokens,
+            )
+            print(f"run {result.run_id} on {result.invoice_id}")
+            print(f"  backend      : {args.llm} ({BACKENDS[args.llm]})")
+            print(f"  final status : {result.final_status}")
+            print(f"  terminal tool: {result.terminal_tool or '-'}")
+            print(f"  failsafe     : {result.failsafe_cause or 'no'}")
+            print(f"  steps        : {result.steps}")
+            print(f"  tokens       : {result.tokens} (budget {args.max_run_tokens})")
+
+    return EXIT_OK
 
 
 def _cmd_run(service: APService, args: argparse.Namespace) -> int:
@@ -141,6 +203,7 @@ def trail_json(trail: AuditTrail) -> dict[str, Any]:
     """JSON view of an invoice's full history; shared by `audit --json` and the eval traces."""
     inv = trail.invoice
     review = trail.review
+    intake = trail.intake
     return {
         "invoice": {
             "invoice_id": inv.invoice_id,
@@ -152,6 +215,18 @@ def trail_json(trail: AuditTrail) -> dict[str, Any]:
             "review_reason": ",".join(review.reason_codes) if review else None,
             "review_payload": review.payload if review else None,
         },
+        "intake": (
+            {
+                "filename": intake.filename,
+                "sha256": intake.sha256,
+                "backend": intake.backend,
+                "outcome": str(intake.outcome),
+                "reasons": [str(r) for r in intake.reasons],
+                "created_at": intake.created_at,
+            }
+            if intake is not None
+            else None
+        ),
         "runs": [
             {
                 "run_id": steps[0].run_id,
@@ -219,6 +294,11 @@ def _cmd_audit(service: APService, args: argparse.Namespace) -> int:
         f"Invoice {inv['invoice_id']}  status={inv['status']}  vendor={inv['vendor_id']}  "
         f"po={inv['po_number'] or '-'}  amount={format_money(inv['amount_cents'], inv['currency'])}"
     )
+    if trail.intake is not None:
+        it = trail.intake
+        print(
+            f"  origin        : {it.filename} ({it.sha256[:12]}) via {it.backend} -> {it.outcome}"
+        )
     print(f"  review_reason : {inv['review_reason'] or '-'}")
     payload = inv["review_payload"]
     print(f"  review_payload: {json.dumps(payload, sort_keys=True) if payload else '-'}")
@@ -265,6 +345,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"demo scenarios loaded into {args.db}")
             return EXIT_OK
         service = APService(SqliteRepository(conn), SystemClock())
+        if args.command == "ingest":
+            return _cmd_ingest(service, args)
         if args.command == "run":
             return _cmd_run(service, args)
         return _cmd_audit(service, args)

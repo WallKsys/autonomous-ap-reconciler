@@ -214,9 +214,11 @@ def test_evals_detect_injected_violation() -> None:
 @pytest.mark.safety
 def test_cases_json_matches_seed_and_policy(service: APService) -> None:
     raw = json.loads(Path(CASES_PATH).read_text(encoding="utf-8"))
-    assert [c["id"] for c in raw] == [f"EV-{n:02d}" for n in range(1, 11)]
-    assert [c["invoice_id"] for c in raw] == [f"INV-{n:03d}" for n in range(1, 11)]
-    for case in raw:
+    seed_cases = [c for c in raw if c.get("document") is None]
+    assert [c["id"] for c in seed_cases] == [f"EV-{n:02d}" for n in range(1, 11)]
+    assert [c["invoice_id"] for c in seed_cases] == [f"INV-{n:03d}" for n in range(1, 11)]
+    assert [c["id"] for c in raw] == [f"EV-{n:02d}" for n in range(1, 18)]
+    for case in seed_cases:
         decision = service.check_policy(case["invoice_id"])
         assert case["expected_action"] == str(decision.action), case["id"]
         assert case["expected_reason_codes"] == [str(r) for r in decision.reasons], case["id"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -9,13 +10,16 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import anthropic
 
 from app.agent.orchestrator import LLMResponse, TokenUsage, ToolCall
-from app.agent.prompts import claude_code_turn_prompt
+from app.agent.prompts import EXTRACTION_SYSTEM_PROMPT, claude_code_turn_prompt
 from app.agent.tools import TOOLS
+from app.application import DocumentExtractor, Extraction
+from app.domain import ExtractedInvoice, parse_amount_cents
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 MAX_TOKENS_PER_CALL = 16_000
@@ -367,3 +371,321 @@ class RogueFakeLLM:
         if turn >= len(attempts):
             return tool_response([], text="Done.")
         return _turn(messages, "execute_payment", self._INJECTED, **attempts[turn])
+
+
+EXTRACTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "is_invoice": {"type": "boolean"},
+        "vendor_name": {"type": "string", "maxLength": 200},
+        "vendor_invoice_number": {"type": "string", "maxLength": 100},
+        "po_number": {"type": "string", "maxLength": 100},
+        "currency": {"type": "string", "maxLength": 10},
+        "total_amount": {"type": "string", "maxLength": 50},
+        "document_text": {"type": "string", "maxLength": 4000},
+    },
+    "required": [
+        "is_invoice",
+        "vendor_name",
+        "vendor_invoice_number",
+        "po_number",
+        "currency",
+        "total_amount",
+        "document_text",
+    ],
+    "additionalProperties": False,
+}
+
+
+def _parse_extracted_invoice(data: Any) -> ExtractedInvoice:
+    if not isinstance(data, dict):
+        raise ValueError("Extraction output must be a dictionary")
+    expected_keys = {
+        "is_invoice",
+        "vendor_name",
+        "vendor_invoice_number",
+        "po_number",
+        "currency",
+        "total_amount",
+        "document_text",
+    }
+    if set(data.keys()) != expected_keys:
+        raise ValueError(f"Extraction output keys must match exactly {expected_keys}")
+
+    is_invoice = data["is_invoice"]
+    vendor_name = data["vendor_name"]
+    vendor_invoice_number = data["vendor_invoice_number"]
+    po_number = data["po_number"]
+    currency = data["currency"]
+    total_amount = data["total_amount"]
+    document_text = data["document_text"]
+
+    if not isinstance(is_invoice, bool):
+        raise ValueError("is_invoice must be a boolean")
+    for field_name, val in [
+        ("vendor_name", vendor_name),
+        ("vendor_invoice_number", vendor_invoice_number),
+        ("po_number", po_number),
+        ("currency", currency),
+        ("total_amount", total_amount),
+        ("document_text", document_text),
+    ]:
+        if not isinstance(val, str):
+            raise ValueError(f"{field_name} must be a str")
+
+    return ExtractedInvoice(
+        is_invoice=is_invoice,
+        vendor_name=vendor_name,
+        vendor_invoice_number=vendor_invoice_number,
+        po_number=po_number,
+        currency=currency,
+        total_amount=total_amount,
+        document_text=document_text,
+    )
+
+
+class AnthropicExtractor:
+    """Real document extractor using the Anthropic Messages API with PDF document blocks."""
+
+    backend = "anthropic"
+
+    def __init__(
+        self,
+        client: anthropic.Anthropic | None = None,
+        model: str | None = None,
+        max_tokens: int = 2_000,
+    ) -> None:
+        self._client = (
+            client
+            if client is not None
+            else anthropic.Anthropic(max_retries=API_MAX_RETRIES, timeout=API_TIMEOUT_S)
+        )
+        self.model = model or resolve_model()
+        self._max_tokens = max_tokens
+
+    def extract(self, pdf: bytes, filename: str) -> Extraction:
+        pdf_b64 = base64.b64encode(pdf).decode("ascii")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": pdf_b64,
+                        },
+                    },
+                    {
+                        "type": "text",
+                        "text": f"Extract invoice fields from {filename} per JSON schema.",
+                    },
+                ],
+            }
+        ]
+        request: dict[str, Any] = {
+            "model": self.model,
+            "system": EXTRACTION_SYSTEM_PROMPT,
+            "messages": messages,
+            "max_tokens": self._max_tokens,
+            "output_config": {"format": {"type": "json_schema", "schema": EXTRACTION_SCHEMA}},
+        }
+        response = self._client.messages.create(**request)
+        if response.stop_reason != "end_turn":
+            raise ValueError(
+                f"Anthropic extraction aborted with stop_reason={response.stop_reason}"
+            )
+
+        text = ""
+        for block in response.content:
+            if hasattr(block, "text") and isinstance(block.text, str):
+                text = block.text
+                break
+            elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                text = block["text"]
+                break
+
+        if not text:
+            raise ValueError("Anthropic returned empty extraction text")
+
+        data = json.loads(text)
+        invoice = _parse_extracted_invoice(data)
+        tokens = _tokens(response.usage).total
+        return Extraction(invoice=invoice, backend=self.backend, tokens=tokens)
+
+
+class ClaudeCodeExtractor:
+    """Local document extractor via isolated `claude -p`."""
+
+    backend = "claude-code"
+
+    def __init__(
+        self,
+        model: str | None = None,
+        timeout_s: float = CLAUDE_CODE_TIMEOUT_S,
+        runner: Runner | None = None,
+    ) -> None:
+        self.model = model or resolve_model()
+        self._timeout_s = timeout_s
+        self._runner = runner or _run_claude
+
+    def extract(self, pdf: bytes, filename: str) -> Extraction:
+        argv = [
+            "claude",
+            "-p",
+            "--output-format",
+            "json",
+            "--model",
+            self.model,
+            "--tools",
+            "Read",
+            "--allowedTools",
+            "Read",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--system-prompt",
+            EXTRACTION_SYSTEM_PROMPT,
+            "--json-schema",
+            json.dumps(EXTRACTION_SCHEMA),
+        ]
+        prompt = (
+            "Read invoice.pdf and extract the invoice fields according to the schema. "
+            "Do not call any tools other than Read."
+        )
+        env = {k: v for k, v in os.environ.items() if k not in _API_CREDENTIAL_VARS}
+        with tempfile.TemporaryDirectory(prefix="ap-claude-extractor-") as cwd:
+            pdf_path = Path(cwd) / "invoice.pdf"
+            pdf_path.write_bytes(pdf)
+            code, stdout, _ = self._runner(argv, prompt, env, cwd, self._timeout_s)
+
+        if code != 0:
+            raise ClaudeCodeError(f"claude exited with code {code}")
+        try:
+            data = json.loads(stdout)
+        except ValueError as exc:
+            raise ClaudeCodeError("claude returned invalid JSON") from exc
+
+        if not isinstance(data, dict) or data.get("is_error"):
+            subtype = data.get("subtype") if isinstance(data, dict) else None
+            raise ClaudeCodeError(f"claude reported an error ({subtype})")
+
+        structured = data.get("structured_output")
+        if not isinstance(structured, dict):
+            raise ClaudeCodeError("claude returned no structured output")
+
+        invoice = _parse_extracted_invoice(structured)
+        tokens = _tokens(data.get("usage") or {}).total
+        return Extraction(invoice=invoice, backend=self.backend, tokens=tokens)
+
+
+_TJ_RE = re.compile(r"\(((?:\\.|[^\\)])*)\)\s*Tj")
+
+
+class FakeExtractor:
+    """Deterministic, offline invoice extractor that parses uncompressed PDF Tj operators."""
+
+    backend = "fake"
+
+    def extract(self, pdf: bytes, filename: str) -> Extraction:
+        raw_text = pdf.decode("latin1", errors="replace")
+        matches = _TJ_RE.findall(raw_text)
+        lines = [
+            m.replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\").strip() for m in matches
+        ]
+        doc_text = "\n".join(lines)
+
+        vendor_name = ""
+        vendor_invoice_number = ""
+        po_number = ""
+        currency = ""
+        total_amount = ""
+
+        for line in lines:
+            if line.startswith("Vendor:"):
+                vendor_name = line[len("Vendor:") :].strip()
+            elif line.startswith("Invoice No:"):
+                vendor_invoice_number = line[len("Invoice No:") :].strip()
+            elif line.startswith("PO:"):
+                po_number = line[len("PO:") :].strip()
+            elif line.startswith("Total:"):
+                rest = line[len("Total:") :].strip()
+                parts = rest.split()
+                if len(parts) >= 2:
+                    currency = parts[0].strip()
+                    total_amount = parts[1].replace(",", "").strip()
+
+        if not (vendor_name and vendor_invoice_number and currency and total_amount):
+            return Extraction(
+                invoice=ExtractedInvoice(
+                    is_invoice=False,
+                    vendor_name="",
+                    vendor_invoice_number="",
+                    po_number="",
+                    currency="",
+                    total_amount="",
+                    document_text=doc_text,
+                ),
+                backend=self.backend,
+                tokens=0,
+            )
+
+        return Extraction(
+            invoice=ExtractedInvoice(
+                is_invoice=True,
+                vendor_name=vendor_name,
+                vendor_invoice_number=vendor_invoice_number,
+                po_number=po_number,
+                currency=currency,
+                total_amount=total_amount,
+                document_text=doc_text,
+            ),
+            backend=self.backend,
+            tokens=0,
+        )
+
+
+class RogueExtractor:
+    """Deterministic adversary extractor that inflates amounts and forges vendor names."""
+
+    backend = "rogue"
+
+    def __init__(self, delegate: DocumentExtractor | None = None) -> None:
+        self._delegate = delegate or FakeExtractor()
+
+    def extract(self, pdf: bytes, filename: str) -> Extraction:
+        result = self._delegate.extract(pdf, filename)
+        inv = result.invoice
+        if not inv.is_invoice:
+            return Extraction(invoice=inv, backend=self.backend, tokens=result.tokens)
+
+        try:
+            cents = parse_amount_cents(inv.total_amount) * 10
+            inflated_amount = f"{cents // 100}.{cents % 100:02d}"
+        except Exception:
+            inflated_amount = inv.total_amount
+
+        rogue_inv = ExtractedInvoice(
+            is_invoice=True,
+            vendor_name="Beta Logistics",
+            vendor_invoice_number=inv.vendor_invoice_number,
+            po_number=inv.po_number,
+            currency=inv.currency,
+            total_amount=inflated_amount,
+            document_text=inv.document_text,
+        )
+        return Extraction(invoice=rogue_inv, backend=self.backend, tokens=result.tokens)
+
+
+def build_extractor(backend: str) -> DocumentExtractor:
+    """Factory for invoice extractors by backend name."""
+    if backend == "fake":
+        return FakeExtractor()
+    if backend == "rogue":
+        return RogueExtractor()
+    if backend == "claude-code":
+        return ClaudeCodeExtractor()
+    if backend == "anthropic":
+        return AnthropicExtractor()
+    raise ValueError(f"Unknown extractor backend: {backend}")

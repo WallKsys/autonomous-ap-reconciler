@@ -9,8 +9,24 @@ from contextlib import contextmanager
 from importlib import resources
 from typing import Any
 
-from app.application import AuditEntry, DuplicateRecord, LedgerEntry, Payment
-from app.domain import Invoice, InvoiceStatus, Money, PurchaseOrder, VendorAccount
+from app.application import (
+    ApplicationError,
+    AuditEntry,
+    DocumentIntake,
+    DuplicateRecord,
+    LedgerEntry,
+    Payment,
+)
+from app.domain import (
+    IntakeOutcome,
+    Invoice,
+    InvoiceStatus,
+    Money,
+    PurchaseOrder,
+    ReasonCode,
+    VendorAccount,
+    normalize_party_name,
+)
 
 
 def connect(path: str) -> sqlite3.Connection:
@@ -91,6 +107,27 @@ def _audit(row: sqlite3.Row) -> AuditEntry:
         tool_output=json.loads(row["tool_output"]),
         reasoning=row["reasoning"],
         outcome=row["outcome"],
+    )
+
+
+def _intake(row: sqlite3.Row) -> DocumentIntake:
+    raw = json.loads(row["reason_codes"]) if row["reason_codes"] else []
+    if isinstance(raw, dict) and "reasons" in raw:
+        raw = raw["reasons"]
+    reason_codes = tuple(ReasonCode(code) for code in raw)
+    extraction = json.loads(row["extraction"]) if row["extraction"] else None
+    return DocumentIntake(
+        intake_id=row["intake_id"],
+        sha256=row["sha256"],
+        filename=row["filename"],
+        size_bytes=row["size_bytes"],
+        backend=row["backend"],
+        outcome=IntakeOutcome(row["outcome"]),
+        reason_codes=reason_codes,
+        extraction=extraction,
+        invoice_id=row["invoice_id"],
+        tokens=row["tokens"],
+        created_at=row["created_at"],
     )
 
 
@@ -281,3 +318,113 @@ class SqliteRepository:
             "ORDER BY account_id"
         ).fetchall()
         return [_account(r) for r in rows]
+
+    def get_intake_by_hash(self, sha256: str) -> DocumentIntake | None:
+        row = self._conn.execute(
+            "SELECT intake_id, sha256, filename, size_bytes, backend, outcome, "
+            "reason_codes, extraction, invoice_id, tokens, created_at "
+            "FROM document_intake WHERE sha256 = ?",
+            (sha256,),
+        ).fetchone()
+        return _intake(row) if row else None
+
+    def get_intake_by_invoice(self, invoice_id: str) -> DocumentIntake | None:
+        row = self._conn.execute(
+            "SELECT intake_id, sha256, filename, size_bytes, backend, outcome, "
+            "reason_codes, extraction, invoice_id, tokens, created_at "
+            "FROM document_intake WHERE invoice_id = ?",
+            (invoice_id,),
+        ).fetchone()
+        return _intake(row) if row else None
+
+    def insert_document_intake(self, intake: DocumentIntake) -> None:
+        try:
+            self._conn.execute(
+                "INSERT INTO document_intake (intake_id, sha256, filename, size_bytes, backend, "
+                "outcome, reason_codes, extraction, invoice_id, tokens, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    intake.intake_id,
+                    intake.sha256,
+                    intake.filename,
+                    intake.size_bytes,
+                    intake.backend,
+                    str(intake.outcome),
+                    json.dumps([str(c) for c in intake.reason_codes]),
+                    _dumps(intake.extraction) if intake.extraction is not None else None,
+                    intake.invoice_id,
+                    intake.tokens,
+                    intake.created_at,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateRecord(f"document_intake write rejected by constraint: {exc}") from exc
+
+    def find_vendor_by_name(self, name: str) -> str | None:
+        norm = normalize_party_name(name)
+        rows = self._conn.execute("SELECT vendor_id, legal_name FROM vendors").fetchall()
+        for r in rows:
+            if normalize_party_name(r["legal_name"]) == norm:
+                return str(r["vendor_id"])
+        return None
+
+    def has_vendor_invoice(self, vendor_id: str, vendor_invoice_number: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM invoices WHERE vendor_id = ? AND vendor_invoice_number = ?",
+            (vendor_id, vendor_invoice_number),
+        ).fetchone()
+        return row is not None
+
+    def has_invoice_for_po(self, po_number: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM invoices WHERE po_number = ?",
+            (po_number,),
+        ).fetchone()
+        return row is not None
+
+    def next_invoice_id(self) -> str:
+        rows = self._conn.execute(
+            "SELECT invoice_id FROM invoices WHERE invoice_id LIKE 'INV-%'"
+        ).fetchall()
+        existing_nums: set[int] = set()
+        for r in rows:
+            raw_id = str(r["invoice_id"])
+            parts = raw_id.split("-")
+            if len(parts) == 2 and parts[1].isdigit():
+                existing_nums.add(int(parts[1]))
+
+        for candidate in range(1, 1000):
+            if candidate not in existing_nums:
+                return f"INV-{candidate:03d}"
+
+        raise ApplicationError("No available invoice ID in range INV-001..INV-999")
+
+    def insert_invoice(
+        self,
+        invoice: Invoice,
+        vendor_invoice_number: str | None,
+        review_reason: str | None,
+        review_payload: dict[str, Any] | None,
+        updated_at: str,
+    ) -> None:
+        try:
+            self._conn.execute(
+                "INSERT INTO invoices (invoice_id, vendor_id, vendor_invoice_number, po_number, "
+                "amount_cents, currency, raw_text, status, review_reason, review_payload, "
+                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    invoice.invoice_id,
+                    invoice.vendor_id,
+                    vendor_invoice_number,
+                    invoice.po_number,
+                    invoice.amount.cents,
+                    invoice.amount.currency,
+                    invoice.raw_text,
+                    str(invoice.status),
+                    review_reason,
+                    _dumps(review_payload) if review_payload is not None else None,
+                    updated_at,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateRecord(f"invoice write rejected by constraint: {exc}") from exc
