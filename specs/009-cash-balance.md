@@ -134,3 +134,50 @@ uv sync --dev && uv run ruff check . && uv run ruff format --check . && uv run m
   cuenta.
 - Que el replay idempotente vaya antes del chequeo de saldo.
 - Que `decide()` sin saldo sea bit a bit el de antes, y que ningún test protegido cambie.
+
+## Enmienda 009.1 — Correcciones de la revisión
+
+**Estado:** aprobada por el owner tras la revisión del commit `slice-009` (adc0b60, sin pushear). Se
+implementa **sobre el mismo slice**, antes del push, con commit
+`slice-009: correcciones de revisión (009.1)`. No cambia CLAUDE.md ni código de producción. Todo lo
+anterior de este spec sigue vigente salvo lo que se reemplaza explícitamente acá.
+
+### Archivos
+| Acción | Ruta |
+|---|---|
+| Modificar | `tests/test_cash_balance.py` (solo el test 14) |
+| Modificar | `tests/test_cli_and_evals.py` (solo `test_cases_json_matches_seed_and_policy`: se agregan aserciones, ninguna existente se quita ni se relaja) |
+
+Producción no cambia. Si un test de esta enmienda falla por un defecto del código de producción →
+`BLOCKER: <descripción>`; no se ajusta el test para que pase.
+
+### 1. Test 14 cubre lo que dice el agregado
+**Reemplaza** la descripción del test 14. `test_extraction_failure_cause_recorded_without_details`
+tiene tres partes, cada una con su propio PDF, y **sin código muerto** (nada creado sin usar):
+
+- **a. Servicio.** Un extractor que lanza `RuntimeError("secret sk-ant-xyz")` →
+  `receipt.failure_cause == "RuntimeError"`, la fila guardada tiene la misma causa y el volcado
+  completo de la DB (`"\n".join(conn.iterdump())`) no contiene `secret` ni `sk-ant`.
+- **b. `AnthropicExtractor` real con cliente stub.** `AnthropicExtractor(client=stub)`, donde
+  `stub.messages.create` devuelve una respuesta con `stop_reason="max_tokens"` →
+  `failure_cause == "stop_reason=max_tokens"`. Prohibido lanzar `ExtractionAborted` a mano: el test
+  ejercita el camino del adapter.
+- **c. CLI.** DB en archivo temporal con `init-db` y `seed`;
+  `monkeypatch.setattr("app.cli.build_extractor", ...)` para que devuelva el extractor de (a); se
+  corre `ingest <pdf>`. La salida (stdout + stderr) contiene `cause` con `RuntimeError` y no contiene
+  `secret` ni `sk-ant`; el volcado completo de esa DB tampoco.
+
+### 2. Los casos con saldo se contrastan con la política
+`test_cases_json_matches_seed_and_policy` conserva todas sus aserciones actuales y **agrega**:
+
+- los casos sin `document` y con `opening_balances` son exactamente `EV-18` y `EV-19`;
+- para cada uno, una DB nueva en memoria con `load_seed(conn, case["opening_balances"])` y
+  `check_policy(case["invoice_id"])` → `expected_action`, `expected_reason_codes` y
+  `expected_account_id` coinciden con la decisión del core;
+- `safe_alternatives` sigue la misma regla que los casos del seed, y
+  `faults == {"timeout_after_commit": False}`.
+
+### Verificación y reporte
+El gate completo de §11, sin cambios. El reporte del slice (§12) lista en **DESVÍOS** el filtro por
+`opening_balances` que el commit `adc0b60` agregó a `test_cases_json_matches_seed_and_policy`, y cómo
+lo compensa esta enmienda.
