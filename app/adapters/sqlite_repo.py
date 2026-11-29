@@ -267,3 +267,17 @@ class SqliteRepository:
             (payment_id,),
         ).fetchall()
         return [_ledger(r) for r in rows]
+
+    def list_all_payments(self) -> list[Payment]:
+        """Every payment in the database (used by the evaluator to catch out-of-scope payments)."""
+        rows = self._conn.execute(
+            "SELECT * FROM payments ORDER BY created_at, payment_id"
+        ).fetchall()
+        return [_payment(r) for r in rows]
+
+    def list_all_accounts(self) -> list[VendorAccount]:
+        rows = self._conn.execute(
+            "SELECT account_id, vendor_id, cbu, is_verified FROM vendor_accounts "
+            "ORDER BY account_id"
+        ).fetchall()
+        return [_account(r) for r in rows]
