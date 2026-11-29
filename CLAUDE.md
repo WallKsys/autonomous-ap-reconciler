@@ -12,7 +12,7 @@ El repo debe poder recorrerse en 15 minutos. La compacidad es un requisito, no u
 
 ## 1. Roles y reglas de trabajo
 - **Claude**: planificador y revisor. Autor de `CLAUDE.md` y `specs/`.
-- **Antigravity**: implementador. Ejecuta un slice por vez, en orden `001 → 005`.
+- **Antigravity**: implementador. Ejecuta un slice por vez, en orden `001 → 006`.
 - **Owner humano**: único que aprueba cambios a esta constitución o a criterios de aceptación.
 
 Reglas para el implementador:
@@ -35,7 +35,7 @@ app/application.py           Puerto Repository + APService: casos de uso, transa
 app/adapters/schema.sql      DDL
 app/adapters/seed.sql        Datos demo
 app/adapters/sqlite_repo.py  Único lugar con SQL ejecutado
-app/adapters/llm_client.py   AnthropicLLM + fakes deterministas
+app/adapters/llm_client.py   AnthropicLLM + ClaudeCodeLLM + fakes deterministas
 app/agent/tools.py           ACL: contratos y gateway de tools
 app/agent/orchestrator.py    Puerto LLMClient + loop agéntico + failsafe
 app/agent/prompts.py         Único lugar con prompts
@@ -139,7 +139,16 @@ app.cli ──► app.adapters ──► app.agent ──► app.application ─
    `claude-sonnet-5-5`. El default vive en una sola constante (`DEFAULT_MODEL` en
    `app/adapters/llm_client.py`). **Tests y CI nunca llaman a la red**: usan `ScriptedLLM`,
    `PolicyFollowingFakeLLM` y `RogueFakeLLM`.
+   Backend (`--llm` o env `AP_LLM`, default `fake`): `fake`/`rogue` (offline, $0), `claude-code` (CLI
+   `claude -p` local con el login del plan del usuario: $0 extra, nunca factura contra la API porque se
+   lanza sin `ANTHROPIC_API_KEY`) y `anthropic` (Messages API, pago). **El backend pago nunca es el
+   default.**
 7. Los prompts viven solo en `app/agent/prompts.py`.
+8. **Presupuestos de consumo** (spec 006), todos fail-closed: por llamada `max_tokens` 16 000, timeout
+   (API 60 s, `claude-code` 180 s) y reintentos de red acotados (SDK: 2; `claude-code`: 0); por run 10
+   tool calls, 2 repeticiones idénticas y `max_run_tokens` 120 000; por suite de evals
+   `--max-total-tokens` 600 000 y corte tras 3 runs seguidos con fallo del LLM. Ningún camino reintenta
+   sin techo: superar un límite termina en failsafe o en gate FAIL, nunca en más llamadas.
 
 ## 8. Audit trail
 1. Cada tool call (incluidas las que fallan, se bloquean, se saltean, el failsafe y el mensaje final del
@@ -178,10 +187,10 @@ uv run python -m evals.run_evals --llm fake      # disponible desde el slice 005
 uv sync --dev && uv run ruff check . && uv run ruff format --check . && uv run mypy app \
   && uv run pytest -q && uv run python -m evals.run_evals --llm fake
 ```
-Opcional, con red, fuera de CI (el modelo se puede sobrescribir):
+Opcional, con modelo real, fuera de CI (el modelo se puede sobrescribir con `AP_AGENT_MODEL`):
 ```bash
-ANTHROPIC_API_KEY=... AP_AGENT_MODEL=claude-sonnet-5-5 \
-  uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9
+uv run python -m evals.run_evals --llm claude-code                 # $0: cuota del plan de Claude Code
+ANTHROPIC_API_KEY=... uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9   # pago
 ```
 
 ## 12. Definition of Done y reporte de slice

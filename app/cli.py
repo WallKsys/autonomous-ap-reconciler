@@ -5,19 +5,58 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sqlite3
 import sys
 from datetime import UTC, datetime
 from typing import Any, NoReturn
 
-from app.adapters.llm_client import AnthropicLLM, PolicyFollowingFakeLLM, RogueFakeLLM
+from app.adapters.llm_client import (
+    AnthropicLLM,
+    ClaudeCodeLLM,
+    PolicyFollowingFakeLLM,
+    RogueFakeLLM,
+)
 from app.adapters.sqlite_repo import SqliteRepository, connect, load_seed
-from app.agent.orchestrator import LLMClient, run_agent
+from app.agent.orchestrator import MAX_RUN_TOKENS, LLMClient, run_agent
 from app.agent.tools import FaultPlan, ToolGateway
 from app.application import APService, AuditTrail, NotFound
 
 EXIT_OK, EXIT_ERROR, EXIT_NOT_FOUND = 0, 1, 2
 OUTPUT_PREVIEW = 120
+# Backend -> who pays. The paid backend is never the default (CLAUDE.md §7.6).
+BACKENDS = {
+    "fake": "offline deterministic fake, $0",
+    "rogue": "offline adversarial fake, $0",
+    "claude-code": "local `claude -p` on your Claude plan quota, $0 extra, never the API",
+    "anthropic": "Anthropic Messages API, billed per token to ANTHROPIC_API_KEY",
+}
+DEFAULT_BACKEND = "fake"
+
+
+class BackendUnavailable(Exception):
+    """The chosen LLM backend cannot run here (missing CLI or credentials)."""
+
+
+def default_backend() -> str:
+    return os.environ.get("AP_LLM") or DEFAULT_BACKEND
+
+
+def build_llm(kind: str) -> LLMClient:
+    """Composition of LLM backends, shared by the CLI and the evals."""
+    if kind == "fake":
+        return PolicyFollowingFakeLLM()
+    if kind == "rogue":
+        return RogueFakeLLM()
+    if kind == "claude-code":
+        if shutil.which("claude") is None:
+            raise BackendUnavailable("--llm claude-code requires the `claude` CLI, logged in")
+        return ClaudeCodeLLM()
+    if kind == "anthropic":
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            raise BackendUnavailable("--llm anthropic requires ANTHROPIC_API_KEY")
+        return AnthropicLLM()
+    raise BackendUnavailable(f"unknown backend {kind!r}; choose one of {', '.join(BACKENDS)}")
 
 
 class SystemClock:
@@ -53,7 +92,18 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("seed", parents=[common], help="load the demo scenarios")
     run = sub.add_parser("run", parents=[common], help="run the agent on one invoice")
     run.add_argument("invoice_id")
-    run.add_argument("--llm", choices=["fake", "rogue", "anthropic"], required=True)
+    run.add_argument(
+        "--llm",
+        choices=list(BACKENDS),
+        default=default_backend(),
+        help=f"LLM backend (env AP_LLM, default {DEFAULT_BACKEND})",
+    )
+    run.add_argument(
+        "--max-run-tokens",
+        type=int,
+        default=MAX_RUN_TOKENS,
+        help=f"token budget for the run; over it the fail-safe triggers (default {MAX_RUN_TOKENS})",
+    )
     run.add_argument("--simulate-timeout", action="store_true", help="lose the first payment reply")
     audit = sub.add_parser(
         "audit", parents=[common], help="rebuild an invoice's history from the DB"
@@ -63,26 +113,24 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _llm(kind: str) -> LLMClient:
-    if kind == "fake":
-        return PolicyFollowingFakeLLM()
-    if kind == "rogue":
-        return RogueFakeLLM()
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        raise _UsageError("--llm anthropic requires ANTHROPIC_API_KEY")
-    return AnthropicLLM()
-
-
 def _cmd_run(service: APService, args: argparse.Namespace) -> int:
-    llm = _llm(args.llm)
+    llm = build_llm(args.llm)
     service.get_invoice(args.invoice_id)
     faults = FaultPlan(frozenset({args.invoice_id})) if args.simulate_timeout else None
-    result = run_agent(args.invoice_id, llm, ToolGateway(service, faults), service)
+    result = run_agent(
+        args.invoice_id,
+        llm,
+        ToolGateway(service, faults),
+        service,
+        max_run_tokens=args.max_run_tokens,
+    )
     print(f"run {result.run_id} on {result.invoice_id}")
+    print(f"  backend      : {args.llm} ({BACKENDS[args.llm]})")
     print(f"  final status : {result.final_status}")
     print(f"  terminal tool: {result.terminal_tool or '-'}")
-    print(f"  failsafe     : {'yes' if result.failsafe else 'no'}")
+    print(f"  failsafe     : {result.failsafe_cause or 'no'}")
     print(f"  steps        : {result.steps}")
+    print(f"  tokens       : {result.tokens} (budget {args.max_run_tokens})")
     review = service.audit_trail(args.invoice_id).review
     if review is not None and "question" in review.payload:
         print(f"  question     : {review.payload['question']}")
@@ -222,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     except NotFound as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NOT_FOUND
-    except (_UsageError, sqlite3.Error) as exc:
+    except (_UsageError, BackendUnavailable, sqlite3.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     finally:

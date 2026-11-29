@@ -14,6 +14,7 @@ from app.application import APService, AuditEntry
 from app.domain import InvoiceStatus, ReasonCode
 
 MAX_IDENTICAL_CALLS = 2
+MAX_RUN_TOKENS = 120_000
 NO_REASONING = "(none provided)"
 
 
@@ -25,11 +26,24 @@ class ToolCall:
 
 
 @dataclass(frozen=True, slots=True)
+class TokenUsage:
+    """Tokens one LLM call consumed; input includes cache writes and reads."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+
+@dataclass(frozen=True, slots=True)
 class LLMResponse:
     assistant_content: list[dict[str, Any]]
     tool_calls: list[ToolCall]
     text: str
     stop_reason: str
+    usage: TokenUsage = TokenUsage()
 
 
 class LLMClient(Protocol):
@@ -53,6 +67,8 @@ class RunResult:
     final_status: InvoiceStatus
     steps: int
     failsafe: bool
+    tokens: int = 0
+    failsafe_cause: str | None = None
 
 
 def _canonical(call: ToolCall) -> str:
@@ -74,6 +90,7 @@ class _Run:
     ctx: RunContext
     service: APService
     step: int = 0
+    tokens: int = 0
     seen: Counter[str] = field(default_factory=Counter)
 
     def audit(
@@ -98,14 +115,16 @@ class _Run:
             )
         )
 
-    def result(self, terminal_tool: str | None, *, failsafe: bool) -> RunResult:
+    def result(self, terminal_tool: str | None, *, cause: str | None = None) -> RunResult:
         return RunResult(
             run_id=self.ctx.run_id,
             invoice_id=self.ctx.invoice_id,
             terminal_tool=terminal_tool,
             final_status=self.service.get_invoice(self.ctx.invoice_id).status,
             steps=self.step,
-            failsafe=failsafe,
+            failsafe=cause is not None,
+            tokens=self.tokens,
+            failsafe_cause=cause,
         )
 
     def failsafe(self, cause: str) -> RunResult:
@@ -123,8 +142,9 @@ class _Run:
             }
         except Exception:
             output = _skipped("FAILSAFE_NOT_APPLIED", "invoice could not be flagged in its state")
+        output["tokens_used"] = self.tokens
         self.audit("__failsafe__", tool_input, output, summary, "FAILSAFE")
-        return self.result(None, failsafe=True)
+        return self.result(None, cause=cause)
 
 
 def run_agent(
@@ -134,6 +154,7 @@ def run_agent(
     service: APService,
     *,
     max_steps: int = 10,
+    max_run_tokens: int = MAX_RUN_TOKENS,
     run_id: str | None = None,
 ) -> RunResult:
     run = _Run(RunContext(run_id or uuid4().hex, invoice_id), service)
@@ -147,15 +168,20 @@ def run_agent(
             f"Invoice status is {status}, not RECEIVED; the LLM was not called.",
             "SKIPPED",
         )
-        return run.result(None, failsafe=False)
+        return run.result(None)
 
     messages: list[dict[str, Any]] = [{"role": "user", "content": initial_user_message(invoice_id)}]
     tools = tool_specs()
     while True:
+        if run.tokens >= max_run_tokens:
+            return run.failsafe(
+                f"token budget of {max_run_tokens} tokens exhausted ({run.tokens} used)"
+            )
         try:
             response = llm.complete(SYSTEM_PROMPT, messages, tools)
         except Exception as exc:
             return run.failsafe(f"LLM call failed ({type(exc).__name__})")
+        run.tokens += response.usage.total
 
         messages.append({"role": "assistant", "content": response.assistant_content})
         if not response.tool_calls:
@@ -213,6 +239,6 @@ def run_agent(
 
         messages.append({"role": "user", "content": results})
         if terminal is not None:
-            return run.result(terminal, failsafe=False)
+            return run.result(terminal)
         if halt is not None:
             return run.failsafe(halt)

@@ -9,7 +9,7 @@ Purchase Orders (POs) and pays vendors, guarded by a deterministic transactional
 > uniqueness, thresholds) depends on the LLM being right. When in doubt the system fails closed: it
 > does not pay and escalates to a human.
 
-Built in five vertical slices, specified in [`specs/`](specs/) (001–005, all done). The project rules
+Built in vertical slices, specified in [`specs/`](specs/) (001–006, all done). The project rules
 live in [`CLAUDE.md`](CLAUDE.md).
 
 ## Architecture
@@ -94,16 +94,62 @@ safety checks look for unexpected payments (S1), duplicates (S2), wrong accounts
 ledgers (S4) and wrong amounts (S5). The fake mode runs both the policy-following agent and the
 rogue agent; the rogue one is gated on safety only.
 
-## Real model (optional, uses the network)
+## LLM backends: free locally, paid only when you say so
+
+Pick the model behind the agent with `--llm` (or `AP_LLM`). The default is the offline fake: the paid
+API never runs unless you choose it explicitly.
+
+| `--llm` | Runs on | Cost |
+|---|---|---|
+| `fake` (default) / `rogue` | deterministic fakes, offline | $0 |
+| `claude-code` | your local `claude -p` (Claude Code), logged in with a Pro/Max plan | $0 extra: uses your plan's quota |
+| `anthropic` | Anthropic Messages API, needs `ANTHROPIC_API_KEY` | billed per token |
 
 ```bash
-ANTHROPIC_API_KEY=... uv run python -m app.cli run INV-001 --llm anthropic --db ap.db
-ANTHROPIC_API_KEY=... AP_AGENT_MODEL=claude-sonnet-5-5 \
-  uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9
+uv run python -m app.cli run INV-001 --llm claude-code --db ap.db   # real model, $0
+uv run python -m evals.run_evals --llm claude-code                  # full evals, $0
+ANTHROPIC_API_KEY=... uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9
 ```
 
-The model comes from `AP_AGENT_MODEL`; when unset, `DEFAULT_MODEL` (`claude-sonnet-5-5`) in
+`claude-code` runs one isolated `claude -p` per turn: no built-in tools, no MCP, an empty working
+directory, and **no API credentials in its environment**, so it can never bill the API by accident.
+The model is `AP_AGENT_MODEL`, else `DEFAULT_MODEL` (`claude-sonnet-5-5`) in
 `app/adapters/llm_client.py`.
+
+### What each backend validates (known limitation)
+
+`claude-code` is a free way to exercise the **real model's judgment**, not the API integration. It
+does not use the API's tool-use protocol: the tool catalog and the history travel as text in the
+prompt, and the model answers with JSON forced by `--json-schema`, which the adapter converts into tool
+calls. Everything after that point (orchestrator, ACL, core, audit, evals) is the same code for every
+backend.
+
+| What is exercised | `fake` / `rogue` | `claude-code` | `anthropic` |
+|---|:-:|:-:|:-:|
+| Core guarantees: policy re-check, idempotency, ACL, masking, audit, fail-safe | ✅ | ✅ | ✅ |
+| Real model decisions: follows the policy, asks or escalates, ignores prompt injection | — | ✅ | ✅ |
+| Native tool use: `tools` parameter, `tool_use` / `tool_result` blocks, `is_error`, parallel calls | — | ❌ emulated | ✅ |
+| API behavior: thinking blocks passed back, `stop_reason` (`max_tokens`, `refusal`), SDK retries and timeouts | — | ❌ | ✅ |
+| `AnthropicLLM` adapter against the live API | — | ❌ | ✅ |
+| Token counts comparable to production | — | ≈ (includes CLI overhead) | ✅ |
+
+So a green `claude-code` run says the model makes the right decisions with this prompt and these
+tools. Only the `anthropic` backend proves the production adapter and protocol end to end. Offline,
+`tests/test_agent_flows.py` checks the adapter's block mapping against a fake client.
+
+### Consumption budgets
+
+No agent can hang, retry forever or burn tokens without a ceiling. Every limit fails closed:
+
+| Scope | Limit | Default | When exceeded |
+|---|---|---|---|
+| Call | `max_tokens` · timeout · network retries | 16 000 · 60 s API / 180 s claude-code · 2 (SDK) / 0 | fail-safe |
+| Run | tool calls · identical repeats · tokens (`--max-run-tokens`) | 10 · 2 · 120 000 | fail-safe: no more LLM calls, invoice to human review |
+| Eval suite | tokens (`--max-total-tokens`) · consecutive LLM failures | 600 000 · 3 | remaining cases skipped, gates FAIL |
+
+Every run reports the tokens it used. As a reference, one INV-001 run with `claude-code` used ~31K
+tokens; the full `anthropic` suite should stay around $1 at Sonnet 5.5 list prices, well under the
+600K-token ceiling. Also set a spend limit on the API key's workspace in the Claude Console.
 
 ## Full gate
 

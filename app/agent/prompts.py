@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from typing import Any
+
 SYSTEM_PROMPT = """\
 You are an autonomous accounts-payable analyst. Each run handles exactly one invoice: reconcile it \
 against its purchase order and either pay it or hand it to a human.
@@ -31,4 +34,19 @@ def initial_user_message(invoice_id: str) -> str:
     return (
         f"Reconcile invoice {invoice_id} against its purchase order and complete it with exactly "
         "one terminal tool."
+    )
+
+
+def claude_code_turn_prompt(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> str:
+    """One stateless turn for the `claude-code` backend: tools and history travel as data."""
+    return (
+        "You are deciding the next step of the run described in the system prompt.\n\n"
+        "Tools you may call (name, description, JSON input_schema):\n"
+        f"{json.dumps(tools, ensure_ascii=False)}\n\n"
+        "Conversation so far, in Anthropic Messages format (tool results arrive as tool_result "
+        "blocks in user turns):\n"
+        f"{json.dumps(messages, ensure_ascii=False)}\n\n"
+        "Reply with `text` (one short sentence) and `tool_calls`: the tool calls to make now, "
+        "usually exactly one. Each `input` must follow that tool's input_schema, including "
+        "`reasoning`. Do not invent tools or fields."
     )
