@@ -36,8 +36,10 @@ app/adapters/schema.sql      DDL
 app/adapters/seed.sql        Datos demo
 app/adapters/sqlite_repo.py  Único lugar con SQL ejecutado
 app/adapters/llm_client.py   AnthropicLLM + ClaudeCodeLLM + fakes deterministas
+app/adapters/mcp_client.py   McpToolProvider + InboxAttachmentStore (spec 012)
 app/agent/tools.py           ACL: contratos y gateway de tools
 app/agent/orchestrator.py    Puerto LLMClient + loop agéntico + failsafe
+app/agent/assistant.py       Asistente de chat: puertos, loop, scope, budgets, failsafe (spec 012)
 app/agent/prompts.py         Único lugar con prompts
 app/cli.py                   Composición raíz CLI
 app/mcp_server.py            Composición raíz MCP (spec 011): servidor stdio `ap-mcp`
@@ -171,6 +173,13 @@ desde spec 012, en `app/adapters/mcp_client.py`.
 | `pay_invoice` | `invoice_id` | un run de reconciliación; el core decide si paga |
 | `get_audit_trail` | `invoice_id` | lectura, enmascarada |
 
+13. **Asistente** (spec 012). El chat es un host MCP que solo ofrece y ejecuta las tools de §6.12; una
+    llamada a cualquier otro nombre → `UNKNOWN_TOOL`, sin llegar al server. `pay_invoice` solo se
+    ejecuta sobre facturas del **scope de la sesión**: las ingeridas en la sesión o un `INV-\d{3}`
+    que el usuario escribió. Fuera de scope → `SCOPE_VIOLATION`, sin llegar al server. El LLM del
+    chat nunca recibe el PDF, su texto ni el nombre original del archivo: los adjuntos se renombran
+    en el host (`upload-<sha256[:16]>.pdf`).
+
 ## 7. Reglas del agente (fail-closed)
 1. Presupuesto: máximo 10 tool calls por run. La misma llamada idéntica (nombre + input canónico) más de
    2 veces → failsafe.
@@ -197,6 +206,11 @@ desde spec 012, en `app/adapters/mcp_client.py`.
    sin techo: superar un límite termina en failsafe o en gate FAIL, nunca en más llamadas.
    Extractor (spec 008): una llamada por documento, `max_tokens` 2 000, el mismo timeout y los mismos
    reintentos de red del backend, PDF ≤ 5 MB. Si falla → `REJECTED / EXTRACTION_FAILED`.
+9. **Chat** (spec 012), todo fail-closed. Por mensaje del usuario: 6 tool calls, 4 llamadas al LLM y
+   2 repeticiones idénticas. Por sesión: 200 000 tokens y 30 mensajes. Por llamada, los límites de
+   §7.8. Superar cualquiera, un error del LLM o la caída del server MCP → respuesta fija
+   `ASSISTANT_FAILSAFE_REPLY`, sin más tool calls. El failsafe del chat no toca facturas: lo ya
+   ejecutado por el core queda, idempotente y auditado.
 
 ## 8. Audit trail
 1. Cada tool call (incluidas las que fallan, se bloquean, se saltean, el failsafe y el mensaje final del
@@ -208,6 +222,9 @@ desde spec 012, en `app/adapters/mcp_client.py`.
 3. `uv run python -m evals.run_evals --llm <backend> --record docs/evals/<backend>` deja evidencia
    versionable (spec 007): reporte JSON, snapshot markdown con gráficos Mermaid y la traza de cada run
    reconstruida desde la DB del caso, con el mismo enmascarado del audit.
+4. El historial del chat (spec 012) no se persiste en la DB. La evidencia financiera de una
+   conversación es la de siempre: los intakes, los runs con sus pasos y los pagos. Las evals de chat
+   guardan la transcripción en su reporte.
 
 ## 9. Stack y dependencias (lista cerrada)
 - Python ≥ 3.12 (`.python-version`), entorno y lockfile gestionados con `uv`.
@@ -284,7 +301,7 @@ monedas, tools).
 | 009 | Saldo de la cuenta operativa y `INSUFFICIENT_FUNDS` | §3, §4.8 (incluidas en esta versión) |
 | 010 | Facturas de servicios de Argentina (ARS, empresas adheridas, vencimientos) | §3, §6.1, §6.6, §6.10, §6.11 (incluidas en esta versión) |
 | 011 | Servidor MCP `ap-mcp` (SDK oficial `mcp`) | §2, §6.12, §9 y ampliación aditiva de `test_architecture.py` (incluidas en esta versión) |
-| 012 | Asistente conversacional (cliente MCP, budgets de chat) | §2, §6, §7 |
+| 012 | Asistente conversacional (cliente MCP, budgets de chat) | §2, §6.13, §7.9, §8.4 y ampliación aditiva de `test_architecture.py` (incluidas en esta versión) |
 | 013 | Web responsive + PWA | §2 |
 | 014 | Bot de Telegram (allowlist de `chat_id`) | §2 |
 
