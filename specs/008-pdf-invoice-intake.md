@@ -191,3 +191,94 @@ extracción real sobre los 7 PDFs.
 - Que el extractor nunca se llame dentro de una transacción ni para un hash ya visto.
 - Que `document_intake` sea inmutable y la idempotencia por hash resista carreras.
 - Que el fake y los tests sigan offline, y que `app.domain` siga sin imports nuevos.
+
+---
+
+## Enmienda 008.1 — Correcciones de la revisión
+
+**Estado:** aprobada por el owner tras la revisión del commit `slice-008` (1ba6529, sin pushear). Se
+implementa **sobre el mismo slice**, antes del push, con commit
+`slice-008: correcciones de revisión (008.1)`. Cambia CLAUDE.md §5.7 y §7.8. Todo lo
+anterior de este spec sigue vigente salvo lo que se reemplaza explícitamente acá.
+
+### Archivos
+| Acción | Ruta |
+|---|---|
+| Modificar | `app/domain.py`, `app/application.py`, `app/adapters/schema.sql`, `app/adapters/sqlite_repo.py`, `app/adapters/llm_client.py`, `app/cli.py` |
+| Modificar | `tests/test_document_intake.py` (solo agregar tests y casos a las tablas; ninguno existente se debilita) |
+
+### 1. Schema de extracción compatible con structured outputs
+- Structured outputs de la API **no soporta** `minLength` ni `maxLength`, así que una request con esas
+  claves puede fallar siempre.
+- **Reemplaza** "`maxLength` en cada string" de la sección *Extractores*: `EXTRACTION_SCHEMA` (el que se
+  envía a la API y a `--json-schema`) no contiene `minLength`, `maxLength`, `minimum`, `maximum` ni
+  `pattern`.
+- Los largos se validan en `_parse_extracted_invoice`, con constantes del adapter:
+  - `vendor_name` ≤ 200, `vendor_invoice_number` ≤ 100, `po_number` ≤ 100, `currency` ≤ 10 y
+    `total_amount` ≤ 50 → si se excede, excepción (`EXTRACTION_FAILED`);
+  - `document_text` se **trunca** a 4 000 caracteres.
+
+### 2. Una falla de extracción se puede reintentar, con techo
+- **Reemplaza** la idempotencia total por hash. El replay por hash aplica solo a intakes **finales**:
+  `ACCEPTED`, `ACCEPTED_FOR_REVIEW` y `REJECTED` por cualquier motivo **excepto** `EXTRACTION_FAILED`.
+  - Un rechazo del precheck (magic o tamaño) es determinista y sigue siendo final.
+- Un intake `REJECTED / EXTRACTION_FAILED` es un **intento fallido**: no bloquea un nuevo intento con
+  el mismo archivo.
+- Como máximo, `MAX_EXTRACTION_ATTEMPTS = 3` intentos fallidos por hash (constante en
+  `application.py`). Con 3 ya registrados, la siguiente ingesta devuelve el último intento con
+  `replayed=True`, **sin llamar al extractor** (§7.8: nada reintenta sin techo).
+- **Persistencia**:
+  - se quita `UNIQUE` de `document_intake.sha256` y se agrega un índice único parcial:
+    `CREATE UNIQUE INDEX ux_intake_final_sha ON document_intake (sha256) WHERE NOT (outcome = 'REJECTED' AND reason_codes = '["EXTRACTION_FAILED"]')`;
+  - IDs: un intake final es `INT-<sha256[:16]>` y el intento fallido n es `INT-<sha256[:16]>-F<n>`;
+  - la tabla sigue siendo inmutable.
+- **Repo**: `get_final_intake_by_hash(sha256)` y `list_failed_attempts(sha256)` reemplazan a
+  `get_intake_by_hash`.
+
+### 3. `claude-code` solo puede leer el PDF del documento
+- **Reemplaza** `--allowedTools Read`: el argv lleva `--tools Read --allowedTools "Read(./invoice.pdf)"`.
+- En `claude -p` no hay prompts de permiso, así que cualquier otra lectura queda denegada.
+- **Verificación manual obligatoria, reportada en el slice report**:
+  - armar un PDF de prueba (fuera del repo) que pida leer `../secret.txt`;
+  - colocar un `secret.txt` en el directorio padre del temporal;
+  - ingerir con `--llm claude-code` y confirmar que el contenido no aparece en el intake.
+
+  Si la sintaxis de la regla no restringe la lectura → `BLOCKER`, sin buscar alternativas por cuenta
+  propia.
+
+### 4. Un conflicto al registrar el intake no deja facturas huérfanas
+- **Reemplaza** el manejo de `DuplicateRecord` dentro de la transacción principal de
+  `ingest_document`.
+- La excepción **sale** de la transacción, para que haya rollback de la factura insertada. Fuera de la
+  transacción se relee el intake final por hash: si existe → replay; si no → se relanza.
+- Es el mismo patrón que `execute_payment` (§4.6). Ningún `return` dentro de una transacción que ya
+  escribió.
+
+### 5. Montos solo con dígitos ASCII
+- `parse_amount_cents` exige `isascii()` además de `isdigit()` en ambas partes del número.
+- `mask_account_numbers` sigue contando **cualquier** dígito Unicode (enmascarar de más es seguro).
+
+### 6. Limpieza (obligatoria)
+- El prompt de `AnthropicExtractor` **no** interpola el nombre del archivo, porque es texto no
+  confiable.
+- Un único helper `_intake_receipt(intake, replayed)` reemplaza los 4 bloques de replay duplicados.
+- `_intake` en el repo pierde la rama muerta del `reason_codes` en formato dict.
+- `ingest --run` reutiliza la impresión de `run` mediante una función compartida, sin duplicarla.
+- El matching de proveedor sale del repo: el repo expone `list_vendors() -> list[tuple[str, str]]` y
+  `APService` compara con `domain.normalize_party_name`. El repo vuelve a no tener reglas.
+
+### Criterios de aceptación 008.1 (agregados a `tests/test_document_intake.py`)
+| # | Test | Marca |
+|---|---|---|
+| 18 | `test_extraction_schema_has_no_unsupported_constraints` (recorrido recursivo: ninguna de las claves prohibidas en `EXTRACTION_SCHEMA`; el `json_schema` enviado por `AnthropicExtractor` y por `ClaudeCodeExtractor` es ese mismo schema) | `safety` |
+| 19 | `test_parse_rejects_overlong_fields_and_truncates_text` | — |
+| 20 | `test_failed_extraction_is_retryable_up_to_cap` (1ª falla → 2ª con éxito: `ACCEPTED`, 1 factura, 2 intakes; con 3 fallas, la 4ª no llama al extractor y es `replayed`) | `safety` |
+| 21 | `test_claude_code_read_scoped_to_invoice_pdf` (argv con `Read(./invoice.pdf)` y sin `Read` suelto en `--allowedTools`) | `safety` |
+| 22 | `test_intake_conflict_rolls_back_invoice` (repo que falla al insertar el intake después de la factura → 0 facturas nuevas commiteadas) | `safety` |
+| 23 | `test_parse_amount_cents_integer_only` amplía su tabla con `'١٢٣٤.٥٠'` y `'２５００'` como inválidos | `safety` |
+| 24 | `test_anthropic_prompt_has_no_filename` | — |
+
+### Verificación
+El gate completo de §11, sin cambios. Opcional, **con aprobación del owner** (~$0.01):
+`ingest tests/fixtures/invoices/acme-po110-ok.pdf --llm anthropic`, para confirmar que la API acepta
+el schema.

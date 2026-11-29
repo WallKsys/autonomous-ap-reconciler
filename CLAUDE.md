@@ -119,8 +119,11 @@ desde spec 012, en `app/adapters/mcp_client.py`.
 5. Una factura se paga como máximo una vez (`UNIQUE(payments.invoice_id)`), con cualquier clave.
 6. `request_human_input` y `flag_for_human_review` son idempotentes por estado: repetirlos sobre una
    factura que ya está en ese estado devuelve el ticket existente.
-7. La ingesta de documentos es idempotente por `sha256` del archivo: el mismo archivo devuelve el
-   intake original con `replayed=true`, sin volver a llamar al extractor y sin filas nuevas.
+7. La ingesta de documentos es idempotente por `sha256` del archivo. Un archivo con intake **final**
+   (cualquier outcome salvo `REJECTED / EXTRACTION_FAILED`) devuelve el intake original con
+   `replayed=true`, sin volver a llamar al extractor y sin filas nuevas. Una falla de extracción es un
+   intento que se puede reintentar, como máximo 3 veces por archivo (spec 008.1); después, replay sin
+   llamar al extractor.
 
 ## 6. Diseño de Tools / Anti-Corruption Layer
 1. Cada tool tiene un modelo de input pydantic v2 con `ConfigDict(extra="forbid", strict=True)`, IDs
@@ -226,8 +229,11 @@ desde spec 012, en `app/adapters/mcp_client.py`.
    tool calls, 2 repeticiones idénticas y `max_run_tokens` 120 000; por suite de evals
    `--max-total-tokens` 600 000 y corte tras 3 runs seguidos con fallo del LLM. Ningún camino reintenta
    sin techo: superar un límite termina en failsafe o en gate FAIL, nunca en más llamadas.
-   Extractor (spec 008): una llamada por documento, `max_tokens` 2 000, el mismo timeout y los mismos
-   reintentos de red del backend, PDF ≤ 5 MB. Si falla → `REJECTED / EXTRACTION_FAILED`.
+   Extractor (spec 008): una llamada por intento, `max_tokens` 2 000, el mismo timeout y los mismos
+   reintentos de red del backend, PDF ≤ 5 MB y como máximo 3 intentos fallidos por archivo. Si falla →
+   `REJECTED / EXTRACTION_FAILED`. Con `claude-code` solo puede leer el PDF del documento
+   (`--allowedTools "Read(./invoice.pdf)"`). El schema enviado a la API no usa restricciones que
+   structured outputs no soporta (`minLength`, `maxLength`, …): los largos se validan en código.
 9. **Chat** (spec 012), todo fail-closed. Por mensaje del usuario: 6 tool calls, 4 llamadas al LLM y
    2 repeticiones idénticas. Por sesión: 200 000 tokens y 30 mensajes. Por llamada, los límites de
    §7.8. Superar cualquiera, un error del LLM o la caída del server MCP → respuesta fija
@@ -320,7 +326,7 @@ monedas, tools).
 
 | Slice | Tema | Enmienda que traerá |
 |---|---|---|
-| 008 | Ingesta de facturas PDF (B2B) | §4.5, §5.7, §6.10, §7.8 (incluidas en esta versión) |
+| 008 | Ingesta de facturas PDF (B2B) | §4.5, §5.7, §6.10, §7.8 (incluidas en esta versión; 008.1 ajusta §5.7 y §7.8) |
 | 009 | Saldo de la cuenta operativa y `INSUFFICIENT_FUNDS` | §3, §4.8 (incluidas en esta versión) |
 | 010 | Facturas de servicios de Argentina (ARS, empresas adheridas, vencimientos) | §3, §6.1, §6.6, §6.10, §6.11 (incluidas en esta versión) |
 | 011 | Servidor MCP `ap-mcp` (SDK oficial `mcp`) | §2, §6.12, §9 y ampliación aditiva de `test_architecture.py` (incluidas en esta versión) |
