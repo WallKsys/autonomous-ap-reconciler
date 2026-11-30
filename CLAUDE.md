@@ -76,7 +76,8 @@ desde spec 012, en `app/adapters/mcp_client.py`.
 
 ## 3. Reglas de dinero
 - Todo monto es `int` en centavos (`amount_cents`). **Prohibido `float`** en `domain`, `application` y
-  en el esquema SQL. El formateo a `1,234.56` ocurre solo en `cli.py`.
+  en el esquema SQL. El formateo a `1,234.56` ocurre solo en las composiciones raíz de los canales
+  (`cli.py`, `web.py`, `telegram_bot.py`), siempre con `format_money` de `app/cli.py`.
 - Monedas: facturas B2B solo en `USD`; facturas de servicios (spec 010) solo en `ARS`. Cualquier otra
   → `ESCALATE / CURRENCY_NOT_SUPPORTED`.
 - Pago automático solo si `amount_cents <= 500_000` (5,000.00 USD).
@@ -188,6 +189,10 @@ desde spec 012, en `app/adapters/mcp_client.py`.
     que el usuario escribió. Fuera de scope → `SCOPE_VIOLATION`, sin llegar al server. El LLM del
     chat nunca recibe el PDF, su texto ni el nombre original del archivo: los adjuntos se renombran
     en el host (`upload-<sha256[:16]>.pdf`).
+    **Confirmación (012.1)**: un `pay_invoice` del LLM nunca paga directo. El host lo convierte en una
+    propuesta (`CONFIRMATION_REQUIRED`), con un resumen que lee del MCP y no del texto del LLM. El
+    pago se ejecuta solo cuando el usuario la confirma con una acción explícita del canal
+    (`AssistantSession.confirm`): nunca por texto libre ni por el LLM.
 14. **Canal web** (spec 013). La web no toca la DB: todo pasa por `AssistantSession` y el MCP.
     - Token **siempre** obligatorio en `/api/*` (`hmac.compare_digest`). En un host que no es loopback,
       sin token explícito, el servidor no arranca.
@@ -236,7 +241,8 @@ desde spec 012, en `app/adapters/mcp_client.py`.
    structured outputs no soporta (`minLength`, `maxLength`, …): los largos se validan en código.
 9. **Chat** (spec 012), todo fail-closed. Por mensaje del usuario: 6 tool calls, 4 llamadas al LLM y
    2 repeticiones idénticas. Por sesión: 200 000 tokens y 30 mensajes. Por llamada, los límites de
-   §7.8. Superar cualquiera, un error del LLM o la caída del server MCP → respuesta fija
+   §7.8. Superar cualquiera, un error del LLM o la caída del server MCP (`TOOL_UNAVAILABLE` o una
+   excepción del provider) → respuesta fija
    `ASSISTANT_FAILSAFE_REPLY`, sin más tool calls. El failsafe del chat no toca facturas: lo ya
    ejecutado por el core queda, idempotente y auditado.
 
@@ -330,7 +336,7 @@ monedas, tools).
 | 009 | Saldo de la cuenta operativa y `INSUFFICIENT_FUNDS` | §3, §4.8 (incluidas en esta versión) |
 | 010 | Facturas de servicios de Argentina (ARS, empresas adheridas, vencimientos) | §3, §6.1, §6.6, §6.10, §6.11 (incluidas en esta versión) |
 | 011 | Servidor MCP `ap-mcp` (SDK oficial `mcp`) | §2, §6.12, §9 y ampliación aditiva de `test_architecture.py` (incluidas en esta versión) |
-| 012 | Asistente conversacional (cliente MCP, budgets de chat) | §2, §6.13, §7.9, §8.4 y ampliación aditiva de `test_architecture.py` (incluidas en esta versión) |
+| 012 | Asistente conversacional (cliente MCP, budgets de chat) | §2, §6.13, §7.9, §8.4 y ampliación aditiva de `test_architecture.py`; 012.1 ajusta §3, §6.13 y §7.9 (incluidas en esta versión) |
 | 013 | Web responsive + PWA | §2 (límite a 21), §6.14, §10 y ampliación de `test_architecture.py` (incluidas en esta versión) |
 | 014 | Bot de Telegram (allowlist de `chat_id`) | §2 (límite a 22), §6.15, §10 y ampliación de `test_architecture.py` (incluidas en esta versión) |
 

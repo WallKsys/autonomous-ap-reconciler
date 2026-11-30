@@ -140,3 +140,38 @@ PDF demo y "pay this invoice". Después, con un túnel, instalar la PWA en el ce
 - Que el token sea obligatorio siempre y que funcionen las defensas contra CSRF y DNS rebinding.
 - Que nada del servidor se renderice como HTML y que el service worker no cachee la API.
 - Que el límite de archivos solo haya subido a 21, con los 6 archivos listados.
+
+## Agregado: confirmación de pagos (enmienda 012.1)
+**Estado:** aprobado por el owner junto con la enmienda 012.1 (CLAUDE.md §6.13). Reemplaza lo que
+indica cada punto; el resto del spec sigue vigente.
+
+- **API.** Se agrega una ruta, con las mismas guardas que `/api/chat` (token, Host, Origin, solo
+  JSON, un mensaje en curso por sesión):
+
+| Método y ruta | Body | Respuesta |
+|---|---|---|
+| `POST /api/confirm` | `{"session_id", "invoice_id"}` (`^INV-\d{3}$`; si no → 400) | `Reply`, igual que `/api/chat` |
+
+- **`Reply` en JSON** (en `/api/chat` y `/api/confirm`) suma:
+  - `proposals`: `[{invoice_id, vendor_name, kind, amount, currency, masked_customer_ref,
+    due_date_1, due_date_2, amount_due_2}]`, donde `amount` y `amount_due_2` son strings formateados
+    en `web.py` con `format_money` (§3);
+  - `payment_result`: el `data` de `pay_invoice`, con el recibo enmascarado y el monto formateado.
+- **UI.**
+  - Cada propuesta se muestra como una tarjeta de confirmación: proveedor, monto, moneda, nº de
+    cliente enmascarado y vencimientos (servicios), y un botón **"Confirm payment"** que llama a
+    `/api/confirm`.
+  - La tarjeta se arma **solo** con los campos de `proposals` (que vienen del host), nunca con el
+    texto del LLM, y con `textContent`.
+  - El botón se deshabilita al hacer clic. Al volver la respuesta se muestra su chip y se refresca el
+    saldo.
+  - El chip de una propuesta (`pay_invoice` con `CONFIRMATION_REQUIRED`) se ve como "awaiting
+    confirmation", no como error.
+- **Tests (reemplazos y agregados):**
+
+| # | Test | Marca |
+|---|---|---|
+| 5 | `test_e2e_chat_attach_pay_and_balance`: EV-11 + "pay this invoice" → una propuesta con `vendor_name` y `amount` "2,500.00", **0 pagos**; `POST /api/confirm` → `pay_invoice ✓`, saldo USD −250000 | — |
+| 6 | `test_sessions_are_isolated`: lo actual, y además la sesión B no puede confirmar una propuesta de la sesión A (`CONFIRMATION_NOT_FOUND_REPLY`, 0 pagos) | `safety` |
+| 15 | `test_confirm_endpoint_guards`: sin token → 401; Origin ajeno → 403; sin JSON → 415; `invoice_id` inválido → 400; en paralelo con un `/api/chat` de la misma sesión → 409. En ningún caso hay llamadas al provider | `safety` |
+| 16 | `test_confirmation_card_uses_proposal_fields_only` (análisis estático de `app.js`: la tarjeta lee solo campos de `proposals` y usa `textContent`) | `safety` |

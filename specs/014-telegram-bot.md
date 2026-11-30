@@ -122,3 +122,30 @@ Manual, fuera de CI: crear el bot, configurar la allowlist,
 - Que los reintentos de red estén acotados.
 - Que el bot no tenga acceso a la DB que no pase por el MCP.
 - Que el límite de archivos solo haya subido a 22.
+
+## Agregado: confirmación de pagos (enmienda 012.1)
+**Estado:** aprobado por el owner junto con la enmienda 012.1 (CLAUDE.md §6.13). Reemplaza lo que
+indica cada punto; el resto del spec sigue vigente.
+
+- **Mostrar la propuesta.** Por cada propuesta de la `Reply`, el bot agrega al texto un bloque fijo
+  en texto plano, armado **solo** con los campos de la propuesta y con `format_money` (§3):
+  ```
+  Payment proposal: <vendor_name>, <monto> <currency> [<masked_customer_ref>]
+  Confirm with /confirm_<NNN>
+  ```
+  `NNN` son los 3 dígitos del `invoice_id`. Telegram solo vuelve clickeables los comandos con
+  `[a-z0-9_]`, por eso no se usa `INV-xxx`.
+- **Confirmar.**
+  - Se aceptan exactamente `^/confirm_(\d{3})$` y `^/confirm INV-(\d{3})$`, y llaman a
+    `session.confirm("INV-<NNN>")` **sin LLM**.
+  - Cualquier otra variante (`/confirm_11`, `/confirm_0111`, argumentos extra) → la ayuda fija, sin
+    confirmar.
+  - La confirmación es de la sesión de ese `chat_id`: un chat no puede confirmar propuestas de otro.
+- **Tests (reemplazos y agregados):**
+
+| # | Test | Marca |
+|---|---|---|
+| 3 | `test_e2e_pdf_with_caption_gets_paid`: EV-11 + "pagá esta factura" → la respuesta trae la propuesta con `/confirm_011` y hay **0 pagos**; `/confirm_011` → `pay_invoice ✓`, saldo USD −250000 | — |
+| 7 | `test_offset_advances_and_redelivery_does_not_double_pay`: el mismo update `/confirm_011` reentregado dos veces → 1 pago | `safety` |
+| 9 | `test_sessions_per_chat_isolated_ttl_and_reset`: lo actual, y además el chat B no puede confirmar con `/confirm_011` la propuesta del chat A (0 pagos) | `safety` |
+| 12 | `test_confirm_command_parsing_without_llm` (las variantes válidas e inválidas de arriba, con un LLM espía en 0 llamadas) | `safety` |
