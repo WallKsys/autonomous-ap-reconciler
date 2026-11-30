@@ -215,16 +215,17 @@ Sin archivos nuevos ni dependencias nuevas.
   class PaidReceipt:
       payment_id: str
       account_id: str
-      masked_destination: str      # masked_cbu o masked_reference
+      masked_destination: str  # masked_cbu o masked_reference
       amount_cents: int
       currency: str
+
 
   @dataclass(frozen=True, slots=True)
   class InvoiceStatusView:
       invoice: Invoice
       utility_bill: UtilityBill | None
-      review_reason_codes: tuple[str, ...]   # vacío si no hay ticket
-      receipt: PaidReceipt | None            # solo si status == PAID
+      review_reason_codes: tuple[str, ...]  # vacío si no hay ticket
+      receipt: PaidReceipt | None  # solo si status == PAID
   ```
   y `APService.invoice_status(invoice_id) -> InvoiceStatusView` (`NotFound` si no existe). Si un
   pago referencia un destino que no está ni en `vendor_accounts` ni en `biller_enrollments`, se
