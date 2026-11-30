@@ -378,7 +378,7 @@ class APService:
             resolution, _ = self.get_payable_account(invoice.vendor_id, invoice.invoice_id)
             enrollment = self._repo.get_enrollment_by_ref(invoice.vendor_id, bill.customer_ref)
             recent_paid_cents: tuple[int, ...] = ()
-            reference_cents = enrollment.reference_amount.cents if enrollment else 0
+            reference_cents = enrollment.reference_amount.cents if enrollment else None
             if enrollment is not None:
                 recent_paid_cents = self._repo.list_recent_payments_for_enrollment(
                     enrollment.enrollment_id, limit=3

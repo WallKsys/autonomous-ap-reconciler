@@ -412,7 +412,7 @@ def decide_utility(
     bill: UtilityBill,
     resolution: AccountResolution,
     recent_paid_cents: tuple[int, ...],
-    reference_cents: int,
+    reference_cents: int | None,
     today: date,
     available_cents: int,
 ) -> Decision:
@@ -424,6 +424,17 @@ def decide_utility(
         or available_cents < 0
     ):
         raise ValueError(f"available_cents must be a non-negative integer, got {available_cents!r}")
+
+    if reference_cents is not None:
+        if (
+            isinstance(reference_cents, bool)
+            or not isinstance(reference_cents, int)
+            or reference_cents <= 0
+        ):
+            raise ValueError(f"reference_cents must be a positive integer, got {reference_cents!r}")
+    else:
+        if resolution.kind is not ResolutionKind.NONE or bool(resolution.candidate_ids):
+            raise ValueError("reference_cents cannot be None when an enrollment resolution exists")
 
     if invoice.status is InvoiceStatus.PAID:
         return Decision(
@@ -459,15 +470,16 @@ def decide_utility(
         if payable_cents > UTILITY_AUTO_APPROVAL_LIMIT_CENTS:
             escalation_reasons.append(ReasonCode.AMOUNT_OVER_AUTO_LIMIT)
 
-        if len(recent_paid_cents) > 0:
-            if (
-                payable_cents * len(recent_paid_cents) * 100
-                > sum(recent_paid_cents) * UTILITY_USUAL_CAP_PCT
-            ):
-                escalation_reasons.append(ReasonCode.AMOUNT_ABOVE_USUAL)
-        else:
-            if payable_cents * 100 > reference_cents * UTILITY_USUAL_CAP_PCT:
-                escalation_reasons.append(ReasonCode.AMOUNT_ABOVE_USUAL)
+        if reference_cents is not None:
+            if len(recent_paid_cents) > 0:
+                if (
+                    payable_cents * len(recent_paid_cents) * 100
+                    > sum(recent_paid_cents) * UTILITY_USUAL_CAP_PCT
+                ):
+                    escalation_reasons.append(ReasonCode.AMOUNT_ABOVE_USUAL)
+            else:
+                if payable_cents * 100 > reference_cents * UTILITY_USUAL_CAP_PCT:
+                    escalation_reasons.append(ReasonCode.AMOUNT_ABOVE_USUAL)
 
         if payable_cents > available_cents:
             escalation_reasons.append(ReasonCode.INSUFFICIENT_FUNDS)

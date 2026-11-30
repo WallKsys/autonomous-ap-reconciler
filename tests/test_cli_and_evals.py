@@ -217,7 +217,7 @@ def test_cases_json_matches_seed_and_policy(service: APService, clock: Any) -> N
     seed_cases = [c for c in raw if c.get("document") is None and c.get("opening_balances") is None]
     assert [c["id"] for c in seed_cases] == [f"EV-{n:02d}" for n in range(1, 11)]
     assert [c["invoice_id"] for c in seed_cases] == [f"INV-{n:03d}" for n in range(1, 11)]
-    assert [c["id"] for c in raw] == [f"EV-{n:02d}" for n in range(1, len(raw) + 1)]
+    assert [c["id"] for c in raw] == [f"EV-{n:02d}" for n in range(1, 27)]
     for case in seed_cases:
         decision = service.check_policy(case["invoice_id"])
         assert case["expected_action"] == str(decision.action), case["id"]

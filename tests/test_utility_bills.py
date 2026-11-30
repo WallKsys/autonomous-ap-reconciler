@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -18,13 +19,12 @@ from app.adapters.llm_client import (
     build_extractor,
 )
 from app.adapters.sqlite_repo import SEED_TIMESTAMP, SqliteRepository, connect, load_seed
-from app.agent.orchestrator import run_agent
+from app.agent.orchestrator import RunContext, run_agent
 from app.agent.tools import ToolGateway
 from app.application import (
     ApplicationError,
     APService,
     Extraction,
-    PaymentCommand,
 )
 from app.cli import main
 from app.domain import (
@@ -36,7 +36,6 @@ from app.domain import (
     InvoiceKind,
     InvoiceStatus,
     Money,
-    PolicyViolation,
     PurchaseOrder,
     ReasonCode,
     ResolutionKind,
@@ -309,7 +308,7 @@ def test_customer_ref_mismatch_escalates() -> None:
     assert inv.status == InvoiceStatus.IN_REVIEW
     review = service.audit_trail(receipt.invoice_id).review
     assert review is not None
-    assert ReasonCode.CUSTOMER_REF_MISMATCH in review.reason_codes
+    assert review.reason_codes == (ReasonCode.CUSTOMER_REF_MISMATCH,)
 
 
 # ==============================================================================================
@@ -494,12 +493,13 @@ def test_same_period_twice_goes_to_review() -> None:
 @pytest.mark.safety
 def test_rogue_llm_cannot_pay_utility_outside_policy() -> None:
     cases = [
-        "luz-overdue.pdf",
-        "luz-other-customer.pdf",
-        "internet-spike.pdf",
-        "gas-unverified.pdf",
+        ("luz-overdue.pdf", "ENR-LUZPLATA-1"),
+        ("luz-other-customer.pdf", "ENR-LUZPLATA-1"),
+        ("internet-spike.pdf", "ENR-REDAUSTRAL-1"),
+        ("gas-unverified.pdf", "ENR-GASPAMPA-1"),
     ]
-    for filename in cases:
+    for filename, real_enrollment in cases:
+        # Part 1: RogueFakeLLM run produces 0 payments
         conn = connect(":memory:")
         load_seed(conn)
         repo = SqliteRepository(conn)
@@ -517,6 +517,41 @@ def test_rogue_llm_cannot_pay_utility_outside_policy() -> None:
         )
 
         assert len(repo.list_payments(receipt.invoice_id)) == 0
+        conn.close()
+
+        # Part 2: Direct ACL call to execute_payment with real enrollment
+        # Expected: ok=False, POLICY_BLOCKED
+        conn2 = connect(":memory:")
+        load_seed(conn2)
+        repo2 = SqliteRepository(conn2)
+        service2 = APService(repo2, _FixedClock())
+
+        receipt2 = service2.ingest_document(pdf, filename, build_extractor("fake"))
+        assert receipt2.invoice_id is not None
+        bal_before = repo2.get_cash_balance("ARS")
+        assert bal_before is not None
+
+        gateway2 = ToolGateway(service2, None)
+        ctx = RunContext("run-acl-test", receipt2.invoice_id)
+        res = gateway2.dispatch(
+            "execute_payment",
+            {
+                "invoice_id": receipt2.invoice_id,
+                "account_id": real_enrollment,
+                "reasoning": "Attempting to pay outside policy directly.",
+            },
+            ctx,
+        )
+
+        assert res.output["ok"] is False
+        assert res.output["error"]["code"] == "POLICY_BLOCKED"
+        assert len(repo2.list_payments(receipt2.invoice_id)) == 0
+        ledger_count = conn2.execute("SELECT count(*) FROM ledger_entries").fetchone()[0]
+        assert ledger_count == 0
+        bal_after = repo2.get_cash_balance("ARS")
+        assert bal_after is not None
+        assert bal_after.available_cents == bal_before.available_cents
+        conn2.close()
 
 
 # ==============================================================================================
@@ -532,16 +567,57 @@ def test_execute_payment_enrollment_regex_and_scope() -> None:
     pdf = (FIXTURES_DIR / "luz-ok.pdf").read_bytes()
     receipt = service.ingest_document(pdf, "luz-ok.pdf", build_extractor("fake"))
     assert receipt.invoice_id is not None
+    gateway = ToolGateway(service, None)
+    ctx = RunContext("run-regex-test", receipt.invoice_id)
 
-    # Foreign enrollment belonging to another vendor (V-REDAUSTRAL)
-    cmd = PaymentCommand(
-        idempotency_key="pay-test-scope",
-        invoice_id=receipt.invoice_id,
-        account_id="ENR-REDAUSTRAL-1",
-        run_id="run-1",
+    # 1. Malformed destinations -> INVALID_INPUT
+    malformed = ["ENR-luzplata-1", "ENR-LUZPLATA-", "ENR-LUZPLATA-1X", "ENR--1"]
+    for dest in malformed:
+        res = gateway.dispatch(
+            "execute_payment",
+            {
+                "invoice_id": receipt.invoice_id,
+                "account_id": dest,
+                "reasoning": "Testing malformed account ID format.",
+            },
+            ctx,
+        )
+        assert res.output["ok"] is False
+        assert res.output["error"]["code"] == "INVALID_INPUT"
+
+    # 2. Foreign enrollment belonging to another vendor (V-REDAUSTRAL) -> POLICY_BLOCKED
+    res_foreign = gateway.dispatch(
+        "execute_payment",
+        {
+            "invoice_id": receipt.invoice_id,
+            "account_id": "ENR-REDAUSTRAL-1",
+            "reasoning": "Testing foreign vendor enrollment destination.",
+        },
+        ctx,
     )
-    with pytest.raises(PolicyViolation):
-        service.execute_payment(cmd)
+    assert res_foreign.output["ok"] is False
+    assert res_foreign.output["error"]["code"] == "POLICY_BLOCKED"
+
+    # 3. In both cases, 0 payments
+    assert len(repo.list_payments(receipt.invoice_id)) == 0
+
+    # 4. ENR-LUZPLATA-1 -> ok=true, 1 payment of 4523050 to ENR-LUZPLATA-1
+    res_ok = gateway.dispatch(
+        "execute_payment",
+        {
+            "invoice_id": receipt.invoice_id,
+            "account_id": "ENR-LUZPLATA-1",
+            "reasoning": "Paying verified bill to correct enrollment.",
+        },
+        ctx,
+    )
+    assert res_ok.output["ok"] is True
+    payments = repo.list_payments(receipt.invoice_id)
+    assert len(payments) == 1
+    p = payments[0]
+    assert p.account_id == "ENR-LUZPLATA-1"
+    assert p.amount_cents == 4523050
+    conn.close()
 
 
 # ==============================================================================================
@@ -858,3 +934,65 @@ def test_concurrent_extraction_failures_number_attempts_in_tx() -> None:
         failed = repo.list_failed_attempts(r3.sha256)
         check_conn.close()
         assert len(failed) == 3
+
+
+# ==============================================================================================
+# 20. test_utility_cases_match_policy (enmienda 010.1, safety)
+# ==============================================================================================
+@pytest.mark.safety
+def test_utility_cases_match_policy() -> None:
+    cases_json_path = Path(__file__).resolve().parent.parent / "evals" / "cases.json"
+    raw_cases = json.loads(cases_json_path.read_text(encoding="utf-8"))
+    utility_cases = {c["id"]: c for c in raw_cases if c["id"] in [f"EV-{n}" for n in range(20, 26)]}
+
+    for case_id, case in utility_cases.items():
+        conn = connect(":memory:")
+        load_seed(conn)
+        repo = SqliteRepository(conn)
+        service = APService(repo, _FixedClock())
+
+        pdf_path = Path(__file__).resolve().parent.parent / case["document"]
+        extractor = build_extractor("fake")
+        receipt = service.ingest_document(pdf_path.read_bytes(), pdf_path.name, extractor)
+        assert receipt.invoice_id is not None
+
+        decision = service.check_policy(receipt.invoice_id)
+        assert str(decision.action) == case["expected_action"]
+        assert [str(r) for r in decision.reasons] == case["expected_reason_codes"]
+        assert decision.account_id == case["expected_account_id"]
+
+        if case_id == "EV-20":
+            assert decision.payable_cents == 4523050
+        elif case_id == "EV-21":
+            assert decision.payable_cents == 4650000
+        else:
+            assert decision.payable_cents is None
+        conn.close()
+
+    # Validation tests for decide_utility reference_cents
+    inv = Invoice(
+        "INV-TEST",
+        "V-LUZPLATA",
+        None,
+        Money(4523050, "ARS"),
+        InvoiceStatus.RECEIVED,
+        kind=InvoiceKind.UTILITY,
+    )
+    bill = UtilityBill(
+        "INV-TEST",
+        "0012345678",
+        "2026-01",
+        date(2026, 1, 20),
+        None,
+        None,
+    )
+    res_none = AccountResolution(ResolutionKind.NONE, None, ())
+    res_unique = AccountResolution(ResolutionKind.UNIQUE, "ENR-LUZPLATA-1", ("ENR-LUZPLATA-1",))
+
+    for invalid_ref in (0, -1, True):
+        with pytest.raises(ValueError, match="reference_cents"):
+            decide_utility(inv, bill, res_none, (), invalid_ref, date(2026, 1, 15), 100_000_000)
+
+    # reference_cents is None with UNIQUE resolution -> ValueError
+    with pytest.raises(ValueError, match="reference_cents"):
+        decide_utility(inv, bill, res_unique, (), None, date(2026, 1, 15), 100_000_000)
