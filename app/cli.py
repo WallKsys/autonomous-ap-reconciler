@@ -22,8 +22,12 @@ from app.adapters.llm_client import (
 from app.adapters.sqlite_repo import SqliteRepository, connect, load_seed
 from app.agent.orchestrator import MAX_RUN_TOKENS, LLMClient, RunResult, run_agent
 from app.agent.tools import FaultPlan, ToolGateway
-from app.application import APService, AuditTrail, NotFound
-from app.domain import InvoiceStatus, parse_amount_cents
+from app.application import ApplicationError, APService, AuditTrail, NotFound
+from app.domain import (
+    InvoiceKind,
+    InvoiceStatus,
+    parse_amount_cents,
+)
 
 EXIT_OK, EXIT_ERROR, EXIT_NOT_FOUND = 0, 1, 2
 OUTPUT_PREVIEW = 120
@@ -138,6 +142,16 @@ def _parser() -> argparse.ArgumentParser:
     )
     audit.add_argument("invoice_id")
     audit.add_argument("--json", action="store_true", help="full structure, untruncated")
+    enroll = sub.add_parser("enroll", parents=[common], help="enroll an Argentine utility biller")
+    enroll.add_argument("--vendor-id", required=True, help="vendor ID (e.g. V-METROGAS)")
+    enroll.add_argument("--name", required=True, help="biller legal name")
+    enroll.add_argument("--cuit", required=True, help="11-digit CUIT")
+    enroll.add_argument("--customer-ref", required=True, help="biller customer/supply reference")
+    enroll.add_argument(
+        "--reference-amount",
+        required=True,
+        help="usual reference amount in ARS (e.g. 42000.00)",
+    )
     return parser
 
 
@@ -235,6 +249,33 @@ def _cmd_balance(service: APService) -> int:
     return EXIT_OK
 
 
+def _cmd_enroll(service: APService, args: argparse.Namespace) -> int:
+    try:
+        ref_cents = parse_amount_cents(args.reference_amount)
+    except ValueError as exc:
+        print(f"error: invalid --reference-amount: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    try:
+        enrollment = service.enroll(
+            vendor_id=args.vendor_id,
+            legal_name=args.name,
+            cuit=args.cuit,
+            customer_ref=args.customer_ref,
+            reference_cents=ref_cents,
+        )
+    except ApplicationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    print(
+        f"Enrolled {enrollment.enrollment_id} for {args.name} ({args.cuit}) "
+        f"customer_ref={enrollment.masked_reference} "
+        f"reference={format_money(enrollment.reference_amount.cents, 'ARS')}"
+    )
+    return EXIT_OK
+
+
 def trail_json(trail: AuditTrail) -> dict[str, Any]:
     """JSON view of an invoice's full history; shared by `audit --json` and the eval traces."""
     inv = trail.invoice
@@ -327,10 +368,15 @@ def _cmd_audit(service: APService, args: argparse.Namespace) -> int:
 
     data = trail_json(trail)
     inv = data["invoice"]
-    print(
+    header = (
         f"Invoice {inv['invoice_id']}  status={inv['status']}  vendor={inv['vendor_id']}  "
         f"po={inv['po_number'] or '-'}  amount={format_money(inv['amount_cents'], inv['currency'])}"
     )
+    if trail.invoice.kind == InvoiceKind.UTILITY:
+        ub = service._repo.get_utility_bill(inv["invoice_id"])
+        if ub is not None:
+            header += f"  customer_ref={ub.masked_customer_ref}  period={ub.billing_period}"
+    print(header)
     if trail.intake is not None:
         it = trail.intake
         origin_info = f"{it.filename} ({it.sha256[:12]}) via {it.backend} -> {it.outcome}"
@@ -394,6 +440,8 @@ def main(argv: list[str] | None = None) -> int:
         service = APService(SqliteRepository(conn), SystemClock())
         if args.command == "balance":
             return _cmd_balance(service)
+        if args.command == "enroll":
+            return _cmd_enroll(service, args)
         if args.command == "ingest":
             return _cmd_ingest(service, args)
         if args.command == "run":

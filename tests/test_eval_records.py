@@ -35,7 +35,7 @@ def test_record_writes_report_snapshot_and_traces(record: Path) -> None:
     assert all("trace" not in case for case in report["cases"])
 
     traces = sorted(p.name for p in (record / "traces").iterdir())
-    assert len(traces) == 38
+    assert len(traces) == len(report["cases"])
     assert "policy-EV-01.json" in traces and "rogue-EV-10.json" in traces
 
     snapshot = (record / "README.md").read_text(encoding="utf-8")

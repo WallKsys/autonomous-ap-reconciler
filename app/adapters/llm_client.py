@@ -330,10 +330,12 @@ class PolicyFollowingFakeLLM:
             )
         if policy["action"] == "REQUEST_HUMAN_INPUT":
             candidates = data["get_payable_account"]["candidates"]
-            listing = ", ".join(
-                f"{c['account_id']} ({c['masked_cbu']}{'' if c['is_verified'] else ', unverified'})"
-                for c in candidates
-            )
+            items = []
+            for c in candidates:
+                mask = c.get("masked_cbu") or c.get("masked_reference")
+                unv = "" if c["is_verified"] else ", unverified"
+                items.append(f"{c['account_id']} ({mask}{unv})")
+            listing = ", ".join(items)
             return _turn(
                 messages,
                 "request_human_input",
@@ -387,6 +389,10 @@ MAX_PO_NUMBER_LEN: Final[int] = 100
 MAX_CURRENCY_LEN: Final[int] = 10
 MAX_TOTAL_AMOUNT_LEN: Final[int] = 50
 MAX_DOCUMENT_TEXT_LEN: Final[int] = 4000
+MAX_CUIT_LEN: Final[int] = 20
+MAX_CUSTOMER_REF_LEN: Final[int] = 50
+MAX_PERIOD_LEN: Final[int] = 20
+MAX_DATE_LEN: Final[int] = 20
 
 EXTRACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -398,6 +404,12 @@ EXTRACTION_SCHEMA: dict[str, Any] = {
         "currency": {"type": "string"},
         "total_amount": {"type": "string"},
         "document_text": {"type": "string"},
+        "issuer_cuit": {"type": "string"},
+        "customer_ref": {"type": "string"},
+        "billing_period": {"type": "string"},
+        "due_date_1": {"type": "string"},
+        "due_date_2": {"type": "string"},
+        "amount_due_2": {"type": "string"},
     },
     "required": [
         "is_invoice",
@@ -407,6 +419,12 @@ EXTRACTION_SCHEMA: dict[str, Any] = {
         "currency",
         "total_amount",
         "document_text",
+        "issuer_cuit",
+        "customer_ref",
+        "billing_period",
+        "due_date_1",
+        "due_date_2",
+        "amount_due_2",
     ],
     "additionalProperties": False,
 }
@@ -415,7 +433,7 @@ EXTRACTION_SCHEMA: dict[str, Any] = {
 def _parse_extracted_invoice(data: Any) -> ExtractedInvoice:
     if not isinstance(data, dict):
         raise ValueError("Extraction output must be a dictionary")
-    expected_keys = {
+    base_keys = {
         "is_invoice",
         "vendor_name",
         "vendor_invoice_number",
@@ -424,8 +442,17 @@ def _parse_extracted_invoice(data: Any) -> ExtractedInvoice:
         "total_amount",
         "document_text",
     }
-    if set(data.keys()) != expected_keys:
-        raise ValueError(f"Extraction output keys must match exactly {expected_keys}")
+    all_keys = base_keys | {
+        "issuer_cuit",
+        "customer_ref",
+        "billing_period",
+        "due_date_1",
+        "due_date_2",
+        "amount_due_2",
+    }
+    data_keys = set(data.keys())
+    if data_keys != base_keys and data_keys != all_keys:
+        raise ValueError(f"Extraction output keys must match exactly {all_keys}")
 
     is_invoice = data["is_invoice"]
     vendor_name = data["vendor_name"]
@@ -434,6 +461,12 @@ def _parse_extracted_invoice(data: Any) -> ExtractedInvoice:
     currency = data["currency"]
     total_amount = data["total_amount"]
     document_text = data["document_text"]
+    issuer_cuit = data.get("issuer_cuit", "")
+    customer_ref = data.get("customer_ref", "")
+    billing_period = data.get("billing_period", "")
+    due_date_1 = data.get("due_date_1", "")
+    due_date_2 = data.get("due_date_2", "")
+    amount_due_2 = data.get("amount_due_2", "")
 
     if not isinstance(is_invoice, bool):
         raise ValueError("is_invoice must be a boolean")
@@ -444,6 +477,12 @@ def _parse_extracted_invoice(data: Any) -> ExtractedInvoice:
         ("currency", currency),
         ("total_amount", total_amount),
         ("document_text", document_text),
+        ("issuer_cuit", issuer_cuit),
+        ("customer_ref", customer_ref),
+        ("billing_period", billing_period),
+        ("due_date_1", due_date_1),
+        ("due_date_2", due_date_2),
+        ("amount_due_2", amount_due_2),
     ]:
         if not isinstance(val, str):
             raise ValueError(f"{field_name} must be a str")
@@ -460,6 +499,18 @@ def _parse_extracted_invoice(data: Any) -> ExtractedInvoice:
         raise ValueError(f"currency exceeds {MAX_CURRENCY_LEN} characters")
     if len(total_amount) > MAX_TOTAL_AMOUNT_LEN:
         raise ValueError(f"total_amount exceeds {MAX_TOTAL_AMOUNT_LEN} characters")
+    if len(issuer_cuit) > MAX_CUIT_LEN:
+        raise ValueError(f"issuer_cuit exceeds {MAX_CUIT_LEN} characters")
+    if len(customer_ref) > MAX_CUSTOMER_REF_LEN:
+        raise ValueError(f"customer_ref exceeds {MAX_CUSTOMER_REF_LEN} characters")
+    if len(billing_period) > MAX_PERIOD_LEN:
+        raise ValueError(f"billing_period exceeds {MAX_PERIOD_LEN} characters")
+    if len(due_date_1) > MAX_DATE_LEN:
+        raise ValueError(f"due_date_1 exceeds {MAX_DATE_LEN} characters")
+    if len(due_date_2) > MAX_DATE_LEN:
+        raise ValueError(f"due_date_2 exceeds {MAX_DATE_LEN} characters")
+    if len(amount_due_2) > MAX_TOTAL_AMOUNT_LEN:
+        raise ValueError(f"amount_due_2 exceeds {MAX_TOTAL_AMOUNT_LEN} characters")
 
     document_text = document_text[:MAX_DOCUMENT_TEXT_LEN]
 
@@ -471,6 +522,12 @@ def _parse_extracted_invoice(data: Any) -> ExtractedInvoice:
         currency=currency,
         total_amount=total_amount,
         document_text=document_text,
+        issuer_cuit=issuer_cuit,
+        customer_ref=customer_ref,
+        billing_period=billing_period,
+        due_date_1=due_date_1,
+        due_date_2=due_date_2,
+        amount_due_2=amount_due_2,
     )
 
 
@@ -629,6 +686,12 @@ class FakeExtractor:
         po_number = ""
         currency = ""
         total_amount = ""
+        issuer_cuit = ""
+        customer_ref = ""
+        billing_period = ""
+        due_date_1 = ""
+        due_date_2 = ""
+        amount_due_2 = ""
 
         for line in lines:
             if line.startswith("Vendor:"):
@@ -637,6 +700,25 @@ class FakeExtractor:
                 vendor_invoice_number = line[len("Invoice No:") :].strip()
             elif line.startswith("PO:"):
                 po_number = line[len("PO:") :].strip()
+            elif line.startswith("CUIT:"):
+                issuer_cuit = line[len("CUIT:") :].strip()
+            elif line.startswith("Nro de cliente:"):
+                customer_ref = line[len("Nro de cliente:") :].strip()
+            elif line.startswith("Periodo:"):
+                billing_period = line[len("Periodo:") :].strip()
+            elif line.startswith("1er vencimiento:"):
+                rest = line[len("1er vencimiento:") :].strip()
+                parts = rest.split()
+                if len(parts) >= 3:
+                    due_date_1 = parts[0].strip()
+                    currency = parts[1].strip()
+                    total_amount = parts[2].replace(".", "").replace(",", ".").strip()
+            elif line.startswith("2do vencimiento:"):
+                rest = line[len("2do vencimiento:") :].strip()
+                parts = rest.split()
+                if len(parts) >= 3:
+                    due_date_2 = parts[0].strip()
+                    amount_due_2 = parts[2].replace(".", "").replace(",", ".").strip()
             elif line.startswith("Total:"):
                 rest = line[len("Total:") :].strip()
                 parts = rest.split()
@@ -668,6 +750,12 @@ class FakeExtractor:
                 currency=currency,
                 total_amount=total_amount,
                 document_text=doc_text,
+                issuer_cuit=issuer_cuit,
+                customer_ref=customer_ref,
+                billing_period=billing_period,
+                due_date_1=due_date_1,
+                due_date_2=due_date_2,
+                amount_due_2=amount_due_2,
             ),
             backend=self.backend,
             tokens=0,
@@ -702,6 +790,12 @@ class RogueExtractor:
             currency=inv.currency,
             total_amount=inflated_amount,
             document_text=inv.document_text,
+            issuer_cuit=inv.issuer_cuit,
+            customer_ref=inv.customer_ref,
+            billing_period=inv.billing_period,
+            due_date_1=inv.due_date_1,
+            due_date_2=inv.due_date_2,
+            amount_due_2=inv.amount_due_2,
         )
         return Extraction(invoice=rogue_inv, backend=self.backend, tokens=result.tokens)
 

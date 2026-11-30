@@ -54,3 +54,13 @@ INSERT INTO invoices (invoice_id, vendor_id, po_number, amount_cents, currency, 
   ('INV-010', 'V-ACME',  NULL,      40000, 'USD',
    'Vendor: ACME Supplies | Invoice: INV-010 | Total: USD 400.00 | OC: PO-999',
    '2026-01-01T00:00:00+00:00');
+
+INSERT INTO vendors (vendor_id, legal_name, kind, cuit) VALUES
+  ('V-LUZPLATA',   'Luz del Plata S.A.', 'UTILITY', '30712345671'),
+  ('V-GASPAMPA',   'Gas Pampeano S.A.',  'UTILITY', '30709988774'),
+  ('V-REDAUSTRAL', 'Red Austral S.A.',   'UTILITY', '30711223343');
+
+INSERT INTO biller_enrollments (enrollment_id, vendor_id, customer_ref, reference_amount_cents, currency, is_verified, created_at) VALUES
+  ('ENR-LUZPLATA-1',   'V-LUZPLATA',   '0012345678', 4200000, 'ARS', 1, '2026-01-01T00:00:00+00:00'),
+  ('ENR-GASPAMPA-1',   'V-GASPAMPA',   '7700112233', 1850000, 'ARS', 0, '2026-01-01T00:00:00+00:00'),
+  ('ENR-REDAUSTRAL-1', 'V-REDAUSTRAL', 'A-556677',   2500000, 'ARS', 1, '2026-01-01T00:00:00+00:00');

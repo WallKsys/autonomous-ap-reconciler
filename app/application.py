@@ -11,21 +11,31 @@ from typing import Any, Final, Protocol
 
 from app.domain import (
     AUTO_APPROVAL_LIMIT_CENTS,
+    UTILITY_AUTO_APPROVAL_LIMIT_CENTS,
+    UTILITY_CURRENCY,
     AccountResolution,
     Action,
     Decision,
+    Enrollment,
     ExtractedInvoice,
     IntakeOutcome,
     Invoice,
+    InvoiceKind,
     InvoiceStatus,
+    Money,
     PolicyViolation,
     PurchaseOrder,
     ReasonCode,
+    UtilityBill,
     VendorAccount,
     assess_intake,
+    billing_date,
     decide,
+    decide_utility,
+    is_valid_cuit,
     mask_account_numbers,
     normalize_party_name,
+    resolve_enrollment,
     resolve_payable_account,
     transition,
 )
@@ -217,6 +227,23 @@ class Repository(Protocol):
     def get_intake_by_invoice(self, invoice_id: str) -> DocumentIntake | None: ...
     def insert_document_intake(self, intake: DocumentIntake) -> None: ...
     def list_vendors(self) -> list[tuple[str, str]]: ...
+    def get_vendor(self, vendor_id: str) -> tuple[str, str, str, str | None] | None: ...
+    def get_vendor_by_cuit(self, cuit: str) -> tuple[str, str, str, str | None] | None: ...
+    def insert_vendor(
+        self, vendor_id: str, legal_name: str, kind: str, cuit: str | None
+    ) -> None: ...
+    def get_utility_bill(self, invoice_id: str) -> UtilityBill | None: ...
+    def insert_utility_bill(self, bill: UtilityBill) -> None: ...
+    def list_enrollments(self, vendor_id: str) -> list[Enrollment]: ...
+    def get_enrollment(self, enrollment_id: str) -> Enrollment | None: ...
+    def get_enrollment_by_ref(self, vendor_id: str, customer_ref: str) -> Enrollment | None: ...
+    def insert_enrollment(self, enrollment: Enrollment, created_at: str) -> None: ...
+    def has_utility_bill_for_period(
+        self, vendor_id: str, customer_ref: str, billing_period: str
+    ) -> bool: ...
+    def list_recent_payments_for_enrollment(
+        self, enrollment_id: str, limit: int = 3
+    ) -> tuple[int, ...]: ...
     def get_cash_balance(self, currency: str) -> CashBalance | None: ...
     def list_cash_balances(self) -> list[CashBalance]: ...
     def has_vendor_invoice(self, vendor_id: str, vendor_invoice_number: str) -> bool: ...
@@ -284,9 +311,58 @@ class APService:
             raise NotFound(f"purchase order {po_number} not found")
         return po
 
-    def get_payable_account(self, vendor_id: str) -> tuple[AccountResolution, list[VendorAccount]]:
+    def get_payable_account(
+        self, vendor_id: str, invoice_id: str | None = None
+    ) -> tuple[AccountResolution, list[VendorAccount] | list[Enrollment]]:
+        vendor_info = self._repo.get_vendor(vendor_id)
+        if vendor_info is not None and vendor_info[2] == "UTILITY":
+            enrollments = self._repo.list_enrollments(vendor_id)
+            customer_ref = ""
+            if invoice_id is not None:
+                bill = self._repo.get_utility_bill(invoice_id)
+                if bill is not None:
+                    customer_ref = bill.customer_ref
+            return resolve_enrollment(vendor_id, customer_ref, enrollments), enrollments
         accounts = self._repo.list_vendor_accounts(vendor_id)
         return resolve_payable_account(vendor_id, accounts), accounts
+
+    def enroll(
+        self,
+        vendor_id: str,
+        legal_name: str,
+        cuit: str,
+        customer_ref: str,
+        reference_cents: int,
+    ) -> Enrollment:
+        if not is_valid_cuit(cuit):
+            raise ApplicationError(f"Invalid CUIT: {cuit}")
+        with self._repo.transaction():
+            vendor = self._repo.get_vendor(vendor_id)
+            if vendor is None:
+                self._repo.insert_vendor(vendor_id, legal_name, "UTILITY", cuit)
+            else:
+                _v_id, v_name, _v_kind, v_cuit = vendor
+                if v_name != legal_name or v_cuit != cuit:
+                    raise ApplicationError(
+                        f"Conflicting vendor data for {vendor_id}: DB has name={v_name!r}, "
+                        f"cuit={v_cuit!r}; submitted name={legal_name!r}, cuit={cuit!r}"
+                    )
+            existing = self._repo.get_enrollment_by_ref(vendor_id, customer_ref)
+            if existing is not None:
+                return existing
+
+            existing_enrollments = self._repo.list_enrollments(vendor_id)
+            vendor_suffix = vendor_id[2:] if vendor_id.startswith("V-") else vendor_id
+            enrollment_id = f"ENR-{vendor_suffix}-{len(existing_enrollments) + 1}"
+            enr = Enrollment(
+                enrollment_id=enrollment_id,
+                vendor_id=vendor_id,
+                customer_ref=customer_ref,
+                reference_amount=Money(reference_cents, UTILITY_CURRENCY),
+                is_verified=True,
+            )
+            self._repo.insert_enrollment(enr, self._now())
+            return enr
 
     def cash_balances(self) -> list[CashBalance]:
         return self._repo.list_cash_balances()
@@ -295,6 +371,35 @@ class APService:
         return self._evaluate(self.get_invoice(invoice_id))[1]
 
     def _evaluate(self, invoice: Invoice) -> tuple[PurchaseOrder | None, Decision, int]:
+        if invoice.kind == InvoiceKind.UTILITY:
+            bill = self._repo.get_utility_bill(invoice.invoice_id)
+            if bill is None:
+                raise ApplicationError(f"utility bill not found for invoice {invoice.invoice_id}")
+            resolution, _ = self.get_payable_account(invoice.vendor_id, invoice.invoice_id)
+            enrollment = self._repo.get_enrollment_by_ref(invoice.vendor_id, bill.customer_ref)
+            recent_paid_cents: tuple[int, ...] = ()
+            reference_cents = enrollment.reference_amount.cents if enrollment else 0
+            if enrollment is not None:
+                recent_paid_cents = self._repo.list_recent_payments_for_enrollment(
+                    enrollment.enrollment_id, limit=3
+                )
+            balance = self._repo.get_cash_balance(invoice.amount.currency)
+            available_cents = balance.available_cents if balance is not None else 0
+            today = billing_date(self._clock.now())
+            return (
+                None,
+                decide_utility(
+                    invoice=invoice,
+                    bill=bill,
+                    resolution=resolution,
+                    recent_paid_cents=recent_paid_cents,
+                    reference_cents=reference_cents,
+                    today=today,
+                    available_cents=available_cents,
+                ),
+                available_cents,
+            )
+
         po = self._repo.get_purchase_order(invoice.po_number) if invoice.po_number else None
         resolution, _ = self.get_payable_account(invoice.vendor_id)
         balance = self._repo.get_cash_balance(invoice.amount.currency)
@@ -343,13 +448,16 @@ class APService:
             raise PolicyViolation(decision)
 
         now = self._now()
+        amount_to_pay = (
+            decision.payable_cents if decision.payable_cents is not None else invoice.amount.cents
+        )
         payment = Payment(
             payment_id="PAY-" + _sha256(cmd.idempotency_key)[:16],
             idempotency_key=cmd.idempotency_key,
             request_fingerprint=fingerprint,
             invoice_id=invoice.invoice_id,
             account_id=decision.account_id,
-            amount_cents=invoice.amount.cents,
+            amount_cents=amount_to_pay,
             currency=invoice.amount.currency,
             run_id=cmd.run_id,
             created_at=now,
@@ -384,16 +492,21 @@ class APService:
             if invoice.status is InvoiceStatus.PENDING_HUMAN_INPUT:
                 return self._stored_ticket(invoice)
             po, decision, available_cents = self._evaluate(invoice)
-            vendor_accounts = {
-                a.account_id for a in self._repo.list_vendor_accounts(invoice.vendor_id)
-            }
-            foreign = [a for a in candidate_account_ids if a not in vendor_accounts]
+            if invoice.kind == InvoiceKind.UTILITY:
+                vendor_destinations = {
+                    e.enrollment_id for e in self._repo.list_enrollments(invoice.vendor_id)
+                }
+            else:
+                vendor_destinations = {
+                    a.account_id for a in self._repo.list_vendor_accounts(invoice.vendor_id)
+                }
+            foreign = [a for a in candidate_account_ids if a not in vendor_destinations]
             if foreign:
                 raise PolicyViolation(
                     decision, f"candidate accounts not owned by {invoice.vendor_id}: {foreign}"
                 )
             payload = {
-                **_evidence(invoice, po, decision, available_cents),
+                **self._evidence(invoice, po, decision, available_cents),
                 "question": question,
                 "candidate_account_ids": list(candidate_account_ids),
                 "run_id": run_id,
@@ -417,7 +530,7 @@ class APService:
             if invoice.status is InvoiceStatus.PAID:
                 raise PolicyViolation(decision, f"invoice {invoice_id} is already paid")
             payload = {
-                **_evidence(invoice, po, decision, available_cents),
+                **self._evidence(invoice, po, decision, available_cents),
                 "agent_reason_codes": [str(code) for code in reason_codes],
                 "agent_summary": summary,
                 "run_id": run_id,
@@ -535,35 +648,49 @@ class APService:
             backend = extraction_obj.backend
             tokens = extraction_obj.tokens
         except Exception as exc:
-            attempt_num = len(failed_attempts) + 1
-            intake_id = f"INT-{file_hash[:16]}-F{attempt_num}"
-            reasons = (ReasonCode.EXTRACTION_FAILED,)
             stop_reason = getattr(exc, "stop_reason", None)
             if stop_reason:
                 cause = f"stop_reason={stop_reason}"
             else:
                 cause = type(exc).__name__
             cause = cause[:80]
-            intake = DocumentIntake(
-                intake_id=intake_id,
-                sha256=file_hash,
-                filename=filename,
-                size_bytes=len(pdf),
-                backend=backend,
-                outcome=IntakeOutcome.REJECTED,
-                reason_codes=reasons,
-                extraction=None,
-                invoice_id=None,
-                tokens=0,
-                created_at=now,
-                failure_cause=cause,
-            )
             with self._repo.transaction():
+                final = self._repo.get_final_intake_by_hash(file_hash)
+                if final is not None:
+                    return _intake_receipt(final, replayed=True)
+                failed = self._repo.list_failed_attempts(file_hash)
+                if len(failed) >= MAX_EXTRACTION_ATTEMPTS:
+                    return _intake_receipt(failed[-1], replayed=True)
+                attempt_num = len(failed) + 1
+                intake_id = f"INT-{file_hash[:16]}-F{attempt_num}"
+                intake = DocumentIntake(
+                    intake_id=intake_id,
+                    sha256=file_hash,
+                    filename=filename,
+                    size_bytes=len(pdf),
+                    backend=backend,
+                    outcome=IntakeOutcome.REJECTED,
+                    reason_codes=(ReasonCode.EXTRACTION_FAILED,),
+                    extraction=None,
+                    invoice_id=None,
+                    tokens=0,
+                    created_at=now,
+                    failure_cause=cause,
+                )
                 self._repo.insert_document_intake(intake)
-            return _intake_receipt(intake, replayed=False)
+                return _intake_receipt(intake, replayed=False)
 
         extracted = extraction_obj.invoice
-        raw_text_masked = mask_account_numbers(extracted.document_text)[:4000]
+        raw_text = mask_account_numbers(extracted.document_text)
+        if extracted.customer_ref.strip():
+            raw_text = raw_text.replace(
+                extracted.customer_ref.strip(),
+                "****" + extracted.customer_ref.strip()[-4:],
+            )
+        raw_text_masked = raw_text[:4000]
+        masked_ref_for_dict = (
+            "****" + extracted.customer_ref.strip()[-4:] if extracted.customer_ref.strip() else ""
+        )
         extraction_dict = {
             "is_invoice": extracted.is_invoice,
             "vendor_name": extracted.vendor_name,
@@ -572,6 +699,12 @@ class APService:
             "currency": extracted.currency,
             "total_amount": extracted.total_amount,
             "document_text": raw_text_masked,
+            "issuer_cuit": extracted.issuer_cuit,
+            "customer_ref": masked_ref_for_dict,
+            "billing_period": extracted.billing_period,
+            "due_date_1": extracted.due_date_1,
+            "due_date_2": extracted.due_date_2,
+            "amount_due_2": extracted.amount_due_2,
         }
 
         try:
@@ -610,34 +743,85 @@ class APService:
         if recheck is not None:
             return _intake_receipt(recheck, replayed=True)
 
-        norm_vendor = normalize_party_name(extracted.vendor_name)
-        vendor_id = next(
-            (
-                vid
-                for vid, name in self._repo.list_vendors()
-                if normalize_party_name(name) == norm_vendor
-            ),
-            None,
-        )
+        cuit_str = extracted.issuer_cuit.strip()
+        vendor_info: tuple[str, str, str, str | None] | None = None
+        cuit_rejected = False
 
-        po_number = extracted.po_number.strip() if extracted.po_number else ""
-        is_valid_po_format = (
-            po_number.startswith("PO-") and len(po_number) == 6 and po_number[3:].isdigit()
-        )
+        if cuit_str:
+            if not is_valid_cuit(cuit_str):
+                cuit_rejected = True
+            else:
+                vendor_info = self._repo.get_vendor_by_cuit(cuit_str)
+                if vendor_info is None:
+                    cuit_rejected = True
+                elif extracted.vendor_name:
+                    norm_vendor = normalize_party_name(extracted.vendor_name)
+                    matching_by_name = next(
+                        (
+                            v
+                            for v in (
+                                self._repo.get_vendor(vid) for vid, _ in self._repo.list_vendors()
+                            )
+                            if v is not None and normalize_party_name(v[1]) == norm_vendor
+                        ),
+                        None,
+                    )
+                    if matching_by_name is not None and matching_by_name[3] != cuit_str:
+                        cuit_rejected = True
+                        vendor_info = None
+        else:
+            norm_vendor = normalize_party_name(extracted.vendor_name)
+            vendor_id_cand = next(
+                (
+                    vid
+                    for vid, name in self._repo.list_vendors()
+                    if normalize_party_name(name) == norm_vendor
+                ),
+                None,
+            )
+            if vendor_id_cand is not None:
+                vendor_info = self._repo.get_vendor(vendor_id_cand)
+
+        if cuit_rejected or vendor_info is None:
+            vendor_id = None
+            vendor_kind = InvoiceKind.B2B
+        else:
+            vendor_id = vendor_info[0]
+            vendor_kind = InvoiceKind(vendor_info[2])
+
         po: PurchaseOrder | None = None
         po_already_invoiced = False
-        if is_valid_po_format:
-            po = self._repo.get_purchase_order(po_number)
-            if po is not None:
-                po_already_invoiced = self._repo.has_invoice_for_po(po_number)
+        if vendor_kind == InvoiceKind.B2B:
+            po_number = extracted.po_number.strip() if extracted.po_number else ""
+            is_valid_po_format = (
+                po_number.startswith("PO-") and len(po_number) == 6 and po_number[3:].isdigit()
+            )
+            if is_valid_po_format:
+                po = self._repo.get_purchase_order(po_number)
+                if po is not None:
+                    po_already_invoiced = self._repo.has_invoice_for_po(po_number)
+        else:
+            po_number = None
 
         is_duplicate_vendor_invoice = False
         if (
-            vendor_id is not None
+            vendor_kind == InvoiceKind.B2B
+            and vendor_id is not None
             and extracted.vendor_invoice_number
             and self._repo.has_vendor_invoice(vendor_id, extracted.vendor_invoice_number)
         ):
             is_duplicate_vendor_invoice = True
+
+        bill_period_already_invoiced = False
+        if (
+            vendor_kind == InvoiceKind.UTILITY
+            and vendor_id is not None
+            and extracted.customer_ref.strip()
+            and extracted.billing_period.strip()
+        ):
+            bill_period_already_invoiced = self._repo.has_utility_bill_for_period(
+                vendor_id, extracted.customer_ref.strip(), extracted.billing_period.strip()
+            )
 
         intake_id = "INT-" + file_hash[:16]
 
@@ -652,6 +836,8 @@ class APService:
                 vendor_id=vendor_id,
                 po=po,
                 po_already_invoiced=po_already_invoiced,
+                vendor_kind=vendor_kind,
+                bill_period_already_invoiced=bill_period_already_invoiced,
             )
             outcome = assessment.outcome
             reasons = assessment.reasons
@@ -669,14 +855,34 @@ class APService:
                     amount=assessment.amount,
                     status=InvoiceStatus.RECEIVED,
                     raw_text=raw_text_masked,
+                    kind=vendor_kind,
+                )
+                vendor_inv_num = (
+                    None
+                    if vendor_kind == InvoiceKind.UTILITY
+                    else (extracted.vendor_invoice_number or None)
                 )
                 self._repo.insert_invoice(
                     invoice=inv,
-                    vendor_invoice_number=extracted.vendor_invoice_number or None,
+                    vendor_invoice_number=vendor_inv_num,
                     review_reason=None,
                     review_payload=None,
                     updated_at=now,
                 )
+                if vendor_kind == InvoiceKind.UTILITY:
+                    if assessment.utility_bill is None:
+                        raise ApplicationError(
+                            "Internal error: accepted utility assessment missing utility_bill"
+                        )
+                    ub = UtilityBill(
+                        invoice_id=invoice_id,
+                        customer_ref=assessment.utility_bill.customer_ref,
+                        billing_period=assessment.utility_bill.billing_period,
+                        due_date_1=assessment.utility_bill.due_date_1,
+                        due_date_2=assessment.utility_bill.due_date_2,
+                        amount_due_2=assessment.utility_bill.amount_due_2,
+                    )
+                    self._repo.insert_utility_bill(ub)
             elif outcome is IntakeOutcome.ACCEPTED_FOR_REVIEW:
                 invoice_id = self._repo.next_invoice_id()
                 if assessment.amount is None or assessment.vendor_id is None:
@@ -688,22 +894,52 @@ class APService:
                     amount=assessment.amount,
                     status=InvoiceStatus.IN_REVIEW,
                     raw_text=raw_text_masked,
+                    kind=vendor_kind,
                 )
-                review_payload = {
-                    "reasons": [str(r) for r in reasons],
-                    "po_number": assessment.po_number,
-                    "vendor_id": assessment.vendor_id,
-                    "invoice_amount_cents": assessment.amount.cents,
-                    "po_amount_cents": po.amount.cents if po is not None else None,
-                    "auto_approval_limit_cents": AUTO_APPROVAL_LIMIT_CENTS,
-                }
+                if vendor_kind == InvoiceKind.UTILITY:
+                    if assessment.utility_bill is None:
+                        raise ApplicationError(
+                            "Internal error: accepted utility assessment missing utility_bill"
+                        )
+                    ub = UtilityBill(
+                        invoice_id=invoice_id,
+                        customer_ref=assessment.utility_bill.customer_ref,
+                        billing_period=assessment.utility_bill.billing_period,
+                        due_date_1=assessment.utility_bill.due_date_1,
+                        due_date_2=assessment.utility_bill.due_date_2,
+                        amount_due_2=assessment.utility_bill.amount_due_2,
+                    )
+                    review_payload = {
+                        "reasons": [str(r) for r in reasons],
+                        "vendor_id": assessment.vendor_id,
+                        "customer_ref": ub.masked_customer_ref,
+                        "billing_period": ub.billing_period,
+                        "invoice_amount_cents": assessment.amount.cents,
+                        "auto_approval_limit_cents": UTILITY_AUTO_APPROVAL_LIMIT_CENTS,
+                    }
+                else:
+                    review_payload = {
+                        "reasons": [str(r) for r in reasons],
+                        "po_number": assessment.po_number,
+                        "vendor_id": assessment.vendor_id,
+                        "invoice_amount_cents": assessment.amount.cents,
+                        "po_amount_cents": po.amount.cents if po is not None else None,
+                        "auto_approval_limit_cents": AUTO_APPROVAL_LIMIT_CENTS,
+                    }
+                vendor_inv_num = (
+                    None
+                    if vendor_kind == InvoiceKind.UTILITY
+                    else (extracted.vendor_invoice_number or None)
+                )
                 self._repo.insert_invoice(
                     invoice=inv,
-                    vendor_invoice_number=extracted.vendor_invoice_number or None,
+                    vendor_invoice_number=vendor_inv_num,
                     review_reason=",".join(str(r) for r in reasons),
                     review_payload=review_payload,
                     updated_at=now,
                 )
+                if vendor_kind == InvoiceKind.UTILITY:
+                    self._repo.insert_utility_bill(ub)
 
         intake = DocumentIntake(
             intake_id=intake_id,
@@ -721,20 +957,55 @@ class APService:
         self._repo.insert_document_intake(intake)
         return _intake_receipt(intake, replayed=False)
 
+    def _evidence(
+        self,
+        invoice: Invoice,
+        po: PurchaseOrder | None,
+        decision: Decision,
+        available_cents: int,
+    ) -> dict[str, Any]:
+        """Review evidence computed by the core from DB state, never from agent input."""
+        evidence: dict[str, Any] = {
+            "invoice_amount_cents": invoice.amount.cents,
+            "po_amount_cents": po.amount.cents if po is not None else None,
+            "variance_bps": decision.variance_bps,
+            "auto_approval_limit_cents": (
+                UTILITY_AUTO_APPROVAL_LIMIT_CENTS
+                if invoice.kind == InvoiceKind.UTILITY
+                else AUTO_APPROVAL_LIMIT_CENTS
+            ),
+            "policy_action": str(decision.action),
+            "policy_reasons": [str(r) for r in decision.reasons],
+            "available_cents": available_cents,
+        }
+        if invoice.kind == InvoiceKind.UTILITY:
+            bill = self._repo.get_utility_bill(invoice.invoice_id)
+            due_window = "OVERDUE"
+            payable_cents: int | None = None
+            baseline_cents = 0
+            if bill is not None:
+                today = billing_date(self._clock.now())
+                if today <= bill.due_date_1:
+                    due_window = "FIRST"
+                    payable_cents = invoice.amount.cents
+                elif bill.due_date_2 is not None and bill.due_date_1 < today <= bill.due_date_2:
+                    due_window = "SECOND"
+                    payable_cents = (
+                        bill.amount_due_2.cents if bill.amount_due_2 is not None else None
+                    )
+                else:
+                    due_window = "OVERDUE"
+                    payable_cents = None
 
-def _evidence(
-    invoice: Invoice,
-    po: PurchaseOrder | None,
-    decision: Decision,
-    available_cents: int,
-) -> dict[str, Any]:
-    """Review evidence computed by the core from DB state, never from agent input."""
-    return {
-        "invoice_amount_cents": invoice.amount.cents,
-        "po_amount_cents": po.amount.cents if po is not None else None,
-        "variance_bps": decision.variance_bps,
-        "auto_approval_limit_cents": AUTO_APPROVAL_LIMIT_CENTS,
-        "policy_action": str(decision.action),
-        "policy_reasons": [str(r) for r in decision.reasons],
-        "available_cents": available_cents,
-    }
+                enrollment = self._repo.get_enrollment_by_ref(invoice.vendor_id, bill.customer_ref)
+                if enrollment is not None:
+                    recent = self._repo.list_recent_payments_for_enrollment(
+                        enrollment.enrollment_id, limit=3
+                    )
+                    baseline_cents = (
+                        sum(recent) // len(recent) if recent else enrollment.reference_amount.cents
+                    )
+            evidence["payable_cents"] = payable_cents
+            evidence["due_window"] = due_window
+            evidence["baseline_cents"] = baseline_cents
+        return evidence

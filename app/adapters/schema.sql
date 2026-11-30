@@ -2,7 +2,9 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE vendors (
   vendor_id   TEXT PRIMARY KEY,
-  legal_name  TEXT NOT NULL UNIQUE
+  legal_name  TEXT NOT NULL UNIQUE,
+  kind        TEXT NOT NULL DEFAULT 'B2B' CHECK (kind IN ('B2B','UTILITY')),
+  cuit        TEXT UNIQUE CHECK (cuit IS NULL OR (length(cuit) = 11 AND cuit NOT GLOB '*[^0-9]*'))
 );
 
 CREATE TABLE vendor_accounts (
@@ -35,19 +37,44 @@ CREATE TABLE invoices (
   review_reason          TEXT,
   review_payload         TEXT CHECK (review_payload IS NULL OR json_valid(review_payload)),
   updated_at             TEXT NOT NULL,
+  kind                   TEXT NOT NULL DEFAULT 'B2B' CHECK (kind IN ('B2B','UTILITY')),
   UNIQUE (vendor_id, vendor_invoice_number)
 );
+
+CREATE TABLE utility_bills (
+  invoice_id           TEXT PRIMARY KEY REFERENCES invoices (invoice_id),
+  customer_ref         TEXT NOT NULL,
+  billing_period       TEXT NOT NULL,
+  due_date_1           TEXT NOT NULL,
+  due_date_2           TEXT,
+  amount_due_2_cents   INTEGER CHECK (amount_due_2_cents IS NULL OR amount_due_2_cents > 0),
+  CHECK ((due_date_2 IS NULL) = (amount_due_2_cents IS NULL))
+);
+
+CREATE TABLE biller_enrollments (
+  enrollment_id          TEXT PRIMARY KEY,
+  vendor_id              TEXT NOT NULL REFERENCES vendors (vendor_id),
+  customer_ref           TEXT NOT NULL,
+  reference_amount_cents INTEGER NOT NULL CHECK (reference_amount_cents > 0),
+  currency               TEXT NOT NULL CHECK (length(currency) = 3),
+  is_verified            INTEGER NOT NULL CHECK (is_verified IN (0, 1)),
+  created_at             TEXT NOT NULL,
+  UNIQUE (vendor_id, customer_ref)
+);
+CREATE INDEX ix_biller_enrollments_vendor ON biller_enrollments (vendor_id, is_verified);
 
 CREATE TABLE payments (
   payment_id           TEXT PRIMARY KEY,
   idempotency_key      TEXT NOT NULL UNIQUE,
   request_fingerprint  TEXT NOT NULL,
   invoice_id           TEXT NOT NULL UNIQUE REFERENCES invoices (invoice_id),
-  account_id           TEXT NOT NULL REFERENCES vendor_accounts (account_id),
+  account_id           TEXT REFERENCES vendor_accounts (account_id),
+  enrollment_id        TEXT REFERENCES biller_enrollments (enrollment_id),
   amount_cents         INTEGER NOT NULL CHECK (amount_cents > 0),
   currency             TEXT NOT NULL CHECK (length(currency) = 3),
   run_id               TEXT,
-  created_at           TEXT NOT NULL
+  created_at           TEXT NOT NULL,
+  CHECK ((account_id IS NULL) <> (enrollment_id IS NULL))
 );
 
 CREATE TABLE ledger_entries (

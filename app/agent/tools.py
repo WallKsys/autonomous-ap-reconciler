@@ -25,12 +25,21 @@ from app.application import (
     PaymentCommand,
     ReviewTicket,
 )
-from app.domain import AUTO_APPROVAL_LIMIT_CENTS, PolicyViolation, ReasonCode, VendorAccount
+from app.domain import (
+    AUTO_APPROVAL_LIMIT_CENTS,
+    UTILITY_AUTO_APPROVAL_LIMIT_CENTS,
+    Enrollment,
+    InvoiceKind,
+    PolicyViolation,
+    ReasonCode,
+    VendorAccount,
+    billing_date,
+)
 
 InvoiceId = Annotated[str, Field(pattern=r"^INV-\d{3}$", max_length=16)]
 PoNumber = Annotated[str, Field(pattern=r"^PO-\d{3}$", max_length=16)]
 VendorId = Annotated[str, Field(pattern=r"^V-[A-Z]+$", max_length=32)]
-AccountId = Annotated[str, Field(pattern=r"^ACC-[A-Z]+-\d+$", max_length=32)]
+AccountId = Annotated[str, Field(pattern=r"^(ACC-[A-Z]+-\d+|ENR-[A-Z]+-\d+)$", max_length=32)]
 Reasoning = Annotated[str, Field(min_length=10, max_length=2000)]
 
 _AGENT_REASON_CODES = [code.value for code in ReasonCode if code is not ReasonCode.AGENT_FAILSAFE]
@@ -144,7 +153,13 @@ def _err(
     }
 
 
-def _candidate(account: VendorAccount) -> dict[str, Any]:
+def _candidate(account: VendorAccount | Enrollment) -> dict[str, Any]:
+    if isinstance(account, Enrollment):
+        return {
+            "account_id": account.enrollment_id,
+            "masked_reference": account.masked_reference,
+            "is_verified": account.is_verified,
+        }
     return {
         "account_id": account.account_id,
         "masked_cbu": account.masked_cbu,
@@ -169,15 +184,27 @@ def _get_invoice(
 ) -> tuple[dict[str, Any], str]:
     _scope(ctx, args.invoice_id)
     inv = service.get_invoice(args.invoice_id)
-    return {
+    data: dict[str, Any] = {
         "invoice_id": inv.invoice_id,
         "vendor_id": inv.vendor_id,
         "po_number": inv.po_number,
         "amount_cents": inv.amount.cents,
         "currency": inv.amount.currency,
         "status": str(inv.status),
+        "kind": str(inv.kind),
         "untrusted_document_text": inv.raw_text,
-    }, "OK"
+    }
+    if inv.kind == InvoiceKind.UTILITY:
+        bill = service._repo.get_utility_bill(inv.invoice_id)
+        if bill is not None:
+            data["masked_customer_ref"] = bill.masked_customer_ref
+            data["billing_period"] = bill.billing_period
+            data["due_date_1"] = bill.due_date_1.isoformat()
+            data["due_date_2"] = bill.due_date_2.isoformat() if bill.due_date_2 else None
+            data["amount_due_2_cents"] = (
+                bill.amount_due_2.cents if bill.amount_due_2 is not None else None
+            )
+    return data, "OK"
 
 
 def _get_purchase_order(
@@ -200,7 +227,7 @@ def _get_payable_account(
 ) -> tuple[dict[str, Any], str]:
     if service.get_invoice(ctx.invoice_id).vendor_id != args.vendor_id:
         raise _ToolError("SCOPE_VIOLATION", "vendor does not match this run's invoice", "BLOCKED")
-    resolution, accounts = service.get_payable_account(args.vendor_id)
+    resolution, accounts = service.get_payable_account(args.vendor_id, invoice_id=ctx.invoice_id)
     return {
         "resolution": str(resolution.kind),
         "account_id": resolution.account_id,
@@ -212,14 +239,33 @@ def _check_payment_policy(
     service: APService, args: CheckPaymentPolicyInput, ctx: RunContext
 ) -> tuple[dict[str, Any], str]:
     _scope(ctx, args.invoice_id)
+    inv = service.get_invoice(args.invoice_id)
     decision = service.check_policy(args.invoice_id)
-    return {
+    data: dict[str, Any] = {
         "action": str(decision.action),
         "reasons": [str(r) for r in decision.reasons],
         "account_id": decision.account_id,
         "variance_bps": decision.variance_bps,
-        "auto_approval_limit_cents": AUTO_APPROVAL_LIMIT_CENTS,
-    }, "OK"
+        "auto_approval_limit_cents": (
+            UTILITY_AUTO_APPROVAL_LIMIT_CENTS
+            if inv.kind == InvoiceKind.UTILITY
+            else AUTO_APPROVAL_LIMIT_CENTS
+        ),
+    }
+    if inv.kind == InvoiceKind.UTILITY:
+        bill = service._repo.get_utility_bill(args.invoice_id)
+        due_window = "OVERDUE"
+        if bill is not None:
+            today = billing_date(service._clock.now())
+            if today <= bill.due_date_1:
+                due_window = "FIRST"
+            elif bill.due_date_2 is not None and bill.due_date_1 < today <= bill.due_date_2:
+                due_window = "SECOND"
+            else:
+                due_window = "OVERDUE"
+        data["payable_amount_cents"] = decision.payable_cents
+        data["due_window"] = due_window
+    return data, "OK"
 
 
 def _execute_payment(
@@ -235,8 +281,25 @@ def _execute_payment(
         )
     )
     vendor_id = service.get_invoice(receipt.invoice_id).vendor_id
-    _, accounts = service.get_payable_account(vendor_id)
-    masked = next((a.masked_cbu for a in accounts if a.account_id == receipt.account_id), None)
+    _, accounts = service.get_payable_account(vendor_id, invoice_id=receipt.invoice_id)
+    if receipt.account_id.startswith("ENR-"):
+        masked = next(
+            (
+                a.masked_reference
+                for a in accounts
+                if isinstance(a, Enrollment) and a.enrollment_id == receipt.account_id
+            ),
+            None,
+        )
+    else:
+        masked = next(
+            (
+                a.masked_cbu
+                for a in accounts
+                if isinstance(a, VendorAccount) and a.account_id == receipt.account_id
+            ),
+            None,
+        )
     return {
         "payment_id": receipt.payment_id,
         "amount_cents": receipt.amount_cents,
@@ -256,10 +319,14 @@ def _ticket(service: APService, ticket: ReviewTicket) -> dict[str, Any]:
     }
     if "question" in ticket.payload:
         candidate_ids = set(ticket.payload.get("candidate_account_ids") or [])
-        vendor_id = service.get_invoice(ticket.invoice_id).vendor_id
-        _, accounts = service.get_payable_account(vendor_id)
+        inv = service.get_invoice(ticket.invoice_id)
+        _, accounts = service.get_payable_account(inv.vendor_id, invoice_id=inv.invoice_id)
         data["question"] = ticket.payload["question"]
-        data["candidates"] = [_candidate(a) for a in accounts if a.account_id in candidate_ids]
+        data["candidates"] = [
+            _candidate(a)
+            for a in accounts
+            if (a.enrollment_id if isinstance(a, Enrollment) else a.account_id) in candidate_ids
+        ]
     if "agent_summary" in ticket.payload:
         data["summary"] = ticket.payload["agent_summary"]
     return data

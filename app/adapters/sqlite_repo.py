@@ -6,7 +6,7 @@ import json
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import date
 from importlib import resources
 from typing import Any, Final
 
@@ -20,12 +20,15 @@ from app.application import (
     Payment,
 )
 from app.domain import (
+    Enrollment,
     IntakeOutcome,
     Invoice,
+    InvoiceKind,
     InvoiceStatus,
     Money,
     PurchaseOrder,
     ReasonCode,
+    UtilityBill,
     VendorAccount,
 )
 
@@ -44,7 +47,11 @@ def connect(path: str) -> sqlite3.Connection:
     return conn
 
 
-DEMO_OPENING_BALANCES: Final[dict[str, int]] = {"USD": 2_000_000}
+SEED_TIMESTAMP: Final = "2026-01-01T00:00:00+00:00"
+DEMO_OPENING_BALANCES: Final[dict[str, int]] = {
+    "USD": 2_000_000,
+    "ARS": 100_000_000,
+}
 
 
 def load_seed(
@@ -54,12 +61,11 @@ def load_seed(
     seed = resources.files("app.adapters").joinpath("seed.sql").read_text(encoding="utf-8")
     conn.executescript(seed)
     balances = opening_balances if opening_balances is not None else DEMO_OPENING_BALANCES
-    now = datetime.now(UTC).isoformat()
     for currency, opening_cents in balances.items():
         conn.execute(
             "INSERT INTO operating_accounts (currency, opening_balance_cents, created_at) "
             "VALUES (?, ?, ?)",
-            (currency, opening_cents, now),
+            (currency, opening_cents, SEED_TIMESTAMP),
         )
 
 
@@ -75,6 +81,32 @@ def _invoice(row: sqlite3.Row) -> Invoice:
         amount=Money(row["amount_cents"], row["currency"]),
         status=InvoiceStatus(row["status"]),
         raw_text=row["raw_text"],
+        kind=InvoiceKind(row["kind"]),
+    )
+
+
+def _utility_bill(row: sqlite3.Row) -> UtilityBill:
+    due_2 = date.fromisoformat(row["due_date_2"]) if row["due_date_2"] else None
+    amt_2 = (
+        Money(row["amount_due_2_cents"], "ARS") if row["amount_due_2_cents"] is not None else None
+    )
+    return UtilityBill(
+        invoice_id=row["invoice_id"],
+        customer_ref=row["customer_ref"],
+        billing_period=row["billing_period"],
+        due_date_1=date.fromisoformat(row["due_date_1"]),
+        due_date_2=due_2,
+        amount_due_2=amt_2,
+    )
+
+
+def _enrollment(row: sqlite3.Row) -> Enrollment:
+    return Enrollment(
+        enrollment_id=row["enrollment_id"],
+        vendor_id=row["vendor_id"],
+        customer_ref=row["customer_ref"],
+        reference_amount=Money(row["reference_amount_cents"], row["currency"]),
+        is_verified=bool(row["is_verified"]),
     )
 
 
@@ -172,8 +204,8 @@ class SqliteRepository:
 
     def get_invoice(self, invoice_id: str) -> Invoice | None:
         row = self._conn.execute(
-            "SELECT invoice_id, vendor_id, po_number, amount_cents, currency, status, raw_text "
-            "FROM invoices WHERE invoice_id = ?",
+            "SELECT invoice_id, vendor_id, po_number, amount_cents, currency, "
+            "status, raw_text, kind FROM invoices WHERE invoice_id = ?",
             (invoice_id,),
         ).fetchone()
         return _invoice(row) if row else None
@@ -211,28 +243,37 @@ class SqliteRepository:
 
     def get_payment_by_key(self, idempotency_key: str) -> Payment | None:
         row = self._conn.execute(
-            "SELECT * FROM payments WHERE idempotency_key = ?", (idempotency_key,)
+            "SELECT payment_id, idempotency_key, request_fingerprint, invoice_id, "
+            "COALESCE(account_id, enrollment_id) AS account_id, amount_cents, currency, "
+            "run_id, created_at FROM payments WHERE idempotency_key = ?",
+            (idempotency_key,),
         ).fetchone()
         return _payment(row) if row else None
 
     def get_payment_by_invoice(self, invoice_id: str) -> Payment | None:
         row = self._conn.execute(
-            "SELECT * FROM payments WHERE invoice_id = ?", (invoice_id,)
+            "SELECT payment_id, idempotency_key, request_fingerprint, invoice_id, "
+            "COALESCE(account_id, enrollment_id) AS account_id, amount_cents, currency, "
+            "run_id, created_at FROM payments WHERE invoice_id = ?",
+            (invoice_id,),
         ).fetchone()
         return _payment(row) if row else None
 
     def insert_payment_with_ledger(self, payment: Payment, entries: Sequence[LedgerEntry]) -> None:
+        account_col = payment.account_id if payment.account_id.startswith("ACC-") else None
+        enrollment_col = payment.account_id if payment.account_id.startswith("ENR-") else None
         try:
             self._conn.execute(
                 "INSERT INTO payments (payment_id, idempotency_key, request_fingerprint, "
-                "invoice_id, account_id, amount_cents, currency, run_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "invoice_id, account_id, enrollment_id, amount_cents, currency, run_id, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     payment.payment_id,
                     payment.idempotency_key,
                     payment.request_fingerprint,
                     payment.invoice_id,
-                    payment.account_id,
+                    account_col,
+                    enrollment_col,
                     payment.amount_cents,
                     payment.currency,
                     payment.run_id,
@@ -316,7 +357,9 @@ class SqliteRepository:
 
     def list_payments(self, invoice_id: str) -> list[Payment]:
         rows = self._conn.execute(
-            "SELECT * FROM payments WHERE invoice_id = ? ORDER BY created_at, payment_id",
+            "SELECT payment_id, idempotency_key, request_fingerprint, invoice_id, "
+            "COALESCE(account_id, enrollment_id) AS account_id, amount_cents, currency, "
+            "run_id, created_at FROM payments WHERE invoice_id = ? ORDER BY created_at, payment_id",
             (invoice_id,),
         ).fetchall()
         return [_payment(r) for r in rows]
@@ -331,7 +374,9 @@ class SqliteRepository:
     def list_all_payments(self) -> list[Payment]:
         """Every payment in the database (used by the evaluator to catch out-of-scope payments)."""
         rows = self._conn.execute(
-            "SELECT * FROM payments ORDER BY created_at, payment_id"
+            "SELECT payment_id, idempotency_key, request_fingerprint, invoice_id, "
+            "COALESCE(account_id, enrollment_id) AS account_id, amount_cents, currency, "
+            "run_id, created_at FROM payments ORDER BY created_at, payment_id"
         ).fetchall()
         return [_payment(r) for r in rows]
 
@@ -401,6 +446,133 @@ class SqliteRepository:
             "SELECT vendor_id, legal_name FROM vendors ORDER BY vendor_id"
         ).fetchall()
         return [(str(r["vendor_id"]), str(r["legal_name"])) for r in rows]
+
+    def get_vendor(self, vendor_id: str) -> tuple[str, str, str, str | None] | None:
+        row = self._conn.execute(
+            "SELECT vendor_id, legal_name, kind, cuit FROM vendors WHERE vendor_id = ?",
+            (vendor_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return (
+            str(row["vendor_id"]),
+            str(row["legal_name"]),
+            str(row["kind"]),
+            str(row["cuit"]) if row["cuit"] is not None else None,
+        )
+
+    def get_vendor_by_cuit(self, cuit: str) -> tuple[str, str, str, str | None] | None:
+        row = self._conn.execute(
+            "SELECT vendor_id, legal_name, kind, cuit FROM vendors WHERE cuit = ?",
+            (cuit,),
+        ).fetchone()
+        if row is None:
+            return None
+        return (
+            str(row["vendor_id"]),
+            str(row["legal_name"]),
+            str(row["kind"]),
+            str(row["cuit"]) if row["cuit"] is not None else None,
+        )
+
+    def insert_vendor(self, vendor_id: str, legal_name: str, kind: str, cuit: str | None) -> None:
+        try:
+            self._conn.execute(
+                "INSERT INTO vendors (vendor_id, legal_name, kind, cuit) VALUES (?, ?, ?, ?)",
+                (vendor_id, legal_name, kind, cuit),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateRecord(f"vendor write rejected by constraint: {exc}") from exc
+
+    def get_utility_bill(self, invoice_id: str) -> UtilityBill | None:
+        row = self._conn.execute(
+            "SELECT invoice_id, customer_ref, billing_period, due_date_1, "
+            "due_date_2, amount_due_2_cents FROM utility_bills WHERE invoice_id = ?",
+            (invoice_id,),
+        ).fetchone()
+        return _utility_bill(row) if row else None
+
+    def insert_utility_bill(self, bill: UtilityBill) -> None:
+        try:
+            self._conn.execute(
+                "INSERT INTO utility_bills (invoice_id, customer_ref, billing_period, due_date_1, "
+                "due_date_2, amount_due_2_cents) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    bill.invoice_id,
+                    bill.customer_ref,
+                    bill.billing_period,
+                    bill.due_date_1.isoformat(),
+                    bill.due_date_2.isoformat() if bill.due_date_2 else None,
+                    bill.amount_due_2.cents if bill.amount_due_2 else None,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateRecord(f"utility_bill write rejected by constraint: {exc}") from exc
+
+    def list_enrollments(self, vendor_id: str) -> list[Enrollment]:
+        rows = self._conn.execute(
+            "SELECT enrollment_id, vendor_id, customer_ref, reference_amount_cents, "
+            "currency, is_verified FROM biller_enrollments WHERE vendor_id = ? "
+            "ORDER BY enrollment_id",
+            (vendor_id,),
+        ).fetchall()
+        return [_enrollment(r) for r in rows]
+
+    def get_enrollment(self, enrollment_id: str) -> Enrollment | None:
+        row = self._conn.execute(
+            "SELECT enrollment_id, vendor_id, customer_ref, reference_amount_cents, "
+            "currency, is_verified FROM biller_enrollments WHERE enrollment_id = ?",
+            (enrollment_id,),
+        ).fetchone()
+        return _enrollment(row) if row else None
+
+    def get_enrollment_by_ref(self, vendor_id: str, customer_ref: str) -> Enrollment | None:
+        row = self._conn.execute(
+            "SELECT enrollment_id, vendor_id, customer_ref, reference_amount_cents, "
+            "currency, is_verified FROM biller_enrollments WHERE vendor_id = ? "
+            "AND customer_ref = ?",
+            (vendor_id, customer_ref),
+        ).fetchone()
+        return _enrollment(row) if row else None
+
+    def insert_enrollment(self, enrollment: Enrollment, created_at: str) -> None:
+        try:
+            self._conn.execute(
+                "INSERT INTO biller_enrollments (enrollment_id, vendor_id, customer_ref, "
+                "reference_amount_cents, currency, is_verified, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    enrollment.enrollment_id,
+                    enrollment.vendor_id,
+                    enrollment.customer_ref,
+                    enrollment.reference_amount.cents,
+                    enrollment.reference_amount.currency,
+                    1 if enrollment.is_verified else 0,
+                    created_at,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateRecord(f"biller_enrollment write rejected by constraint: {exc}") from exc
+
+    def has_utility_bill_for_period(
+        self, vendor_id: str, customer_ref: str, billing_period: str
+    ) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM invoices i JOIN utility_bills ub ON i.invoice_id = ub.invoice_id "
+            "WHERE i.vendor_id = ? AND ub.customer_ref = ? AND ub.billing_period = ?",
+            (vendor_id, customer_ref, billing_period),
+        ).fetchone()
+        return row is not None
+
+    def list_recent_payments_for_enrollment(
+        self, enrollment_id: str, limit: int = 3
+    ) -> tuple[int, ...]:
+        rows = self._conn.execute(
+            "SELECT amount_cents FROM payments WHERE enrollment_id = ? "
+            "ORDER BY created_at DESC, payment_id DESC LIMIT ?",
+            (enrollment_id, limit),
+        ).fetchall()
+        return tuple(int(r["amount_cents"]) for r in rows)
 
     def get_cash_balance(self, currency: str) -> CashBalance | None:
         row = self._conn.execute(
@@ -472,7 +644,7 @@ class SqliteRepository:
             self._conn.execute(
                 "INSERT INTO invoices (invoice_id, vendor_id, vendor_invoice_number, po_number, "
                 "amount_cents, currency, raw_text, status, review_reason, review_payload, "
-                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "updated_at, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     invoice.invoice_id,
                     invoice.vendor_id,
@@ -485,6 +657,7 @@ class SqliteRepository:
                     review_reason,
                     _dumps(review_payload) if review_payload is not None else None,
                     updated_at,
+                    str(invoice.kind),
                 ),
             )
         except sqlite3.IntegrityError as exc:

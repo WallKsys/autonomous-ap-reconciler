@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Final
 
@@ -10,6 +11,18 @@ SUPPORTED_CURRENCY: Final[str] = "USD"
 AUTO_APPROVAL_LIMIT_CENTS: Final[int] = 500_000
 VARIANCE_TOLERANCE_BPS: Final[int] = 200
 _BPS_SCALE: Final[int] = 10_000
+
+UTILITY_CURRENCY: Final[str] = "ARS"
+UTILITY_AUTO_APPROVAL_LIMIT_CENTS: Final[int] = 50_000_000
+UTILITY_USUAL_CAP_PCT: Final[int] = 150
+BILLING_UTC_OFFSET_HOURS: Final[int] = -3
+
+
+class InvoiceKind(StrEnum):
+    """Business category of the incoming invoice."""
+
+    B2B = "B2B"
+    UTILITY = "UTILITY"
 
 
 class InvoiceStatus(StrEnum):
@@ -58,6 +71,10 @@ class ReasonCode(StrEnum):
     DUPLICATE_VENDOR_INVOICE = "DUPLICATE_VENDOR_INVOICE"
     PO_ALREADY_INVOICED = "PO_ALREADY_INVOICED"
     INSUFFICIENT_FUNDS = "INSUFFICIENT_FUNDS"
+    CUSTOMER_REF_MISMATCH = "CUSTOMER_REF_MISMATCH"
+    BILL_OVERDUE = "BILL_OVERDUE"
+    AMOUNT_ABOVE_USUAL = "AMOUNT_ABOVE_USUAL"
+    BILL_PERIOD_ALREADY_INVOICED = "BILL_PERIOD_ALREADY_INVOICED"
 
 
 class IntakeOutcome(StrEnum):
@@ -100,6 +117,40 @@ class Invoice:
     amount: Money
     status: InvoiceStatus
     raw_text: str | None = None
+    kind: InvoiceKind = InvoiceKind.B2B
+
+
+@dataclass(frozen=True, slots=True)
+class UtilityBill:
+    """Domain representation of an Argentine utility bill."""
+
+    invoice_id: str
+    customer_ref: str
+    billing_period: str
+    due_date_1: date
+    due_date_2: date | None = None
+    amount_due_2: Money | None = None
+
+    @property
+    def masked_customer_ref(self) -> str:
+        """Return masked customer reference (**** + last 4 characters)."""
+        return "****" + self.customer_ref[-4:]
+
+
+@dataclass(frozen=True, slots=True)
+class Enrollment:
+    """Verified biller enrollment anchoring trust for utility payments."""
+
+    enrollment_id: str
+    vendor_id: str
+    customer_ref: str
+    reference_amount: Money
+    is_verified: bool
+
+    @property
+    def masked_reference(self) -> str:
+        """Return masked customer reference (**** + last 4 characters)."""
+        return "****" + self.customer_ref[-4:]
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +195,7 @@ class Decision:
     reasons: tuple[ReasonCode, ...]
     account_id: str | None
     variance_bps: int | None
+    payable_cents: int | None = None
 
 
 class DomainError(Exception):
@@ -204,6 +256,61 @@ def resolve_payable_account(
     )
 
 
+def resolve_enrollment(
+    vendor_id: str,
+    customer_ref: str,
+    enrollments: list[Enrollment] | tuple[Enrollment, ...],
+) -> AccountResolution:
+    """Resolve verified biller enrollment for a utility invoice."""
+    matching = [
+        e for e in enrollments if e.vendor_id == vendor_id and e.customer_ref == customer_ref
+    ]
+    if not matching:
+        return AccountResolution(
+            kind=ResolutionKind.NONE,
+            account_id=None,
+            candidate_ids=(),
+        )
+    verified = [e for e in matching if e.is_verified]
+    if len(verified) == 1:
+        return AccountResolution(
+            kind=ResolutionKind.UNIQUE,
+            account_id=verified[0].enrollment_id,
+            candidate_ids=(verified[0].enrollment_id,),
+        )
+    return AccountResolution(
+        kind=ResolutionKind.NONE,
+        account_id=None,
+        candidate_ids=tuple(e.enrollment_id for e in matching),
+    )
+
+
+def billing_date(now_utc: datetime) -> date:
+    """Local date in Argentina (-03:00 fixed offset, no DST)."""
+    if now_utc.tzinfo is None or now_utc.tzinfo.utcoffset(now_utc) is None:
+        raise ValueError("now_utc must be timezone-aware")
+    offset = timezone(timedelta(hours=BILLING_UTC_OFFSET_HOURS))
+    return now_utc.astimezone(offset).date()
+
+
+_CUIT_WEIGHTS: Final[tuple[int, ...]] = (5, 4, 3, 2, 7, 6, 5, 4, 3, 2)
+
+
+def is_valid_cuit(text: str) -> bool:
+    """Validate 11-digit Argentine CUIT using modulo 11 checksum."""
+    if not isinstance(text, str) or len(text) != 11 or not text.isdigit():
+        return False
+    digits = [int(c) for c in text]
+    s = sum(d * w for d, w in zip(digits[:10], _CUIT_WEIGHTS, strict=True))
+    mod = s % 11
+    check = 11 - mod
+    if check == 11:
+        check = 0
+    elif check == 10:
+        return False
+    return digits[10] == check
+
+
 def decide(
     invoice: Invoice,
     po: PurchaseOrder | None,
@@ -211,12 +318,23 @@ def decide(
     available_cents: int | None = None,
 ) -> Decision:
     """Evaluate invoice, purchase order, and account resolution deterministically."""
+    if available_cents is not None:
+        if (
+            isinstance(available_cents, bool)
+            or not isinstance(available_cents, int)
+            or available_cents < 0
+        ):
+            raise ValueError(
+                f"available_cents must be a non-negative integer, got {available_cents!r}"
+            )
+
     if invoice.status is InvoiceStatus.PAID:
         return Decision(
             action=Action.ALREADY_PAID,
             reasons=(),
             account_id=None,
             variance_bps=None,
+            payable_cents=None,
         )
     if invoice.status is not InvoiceStatus.RECEIVED:
         return Decision(
@@ -224,6 +342,7 @@ def decide(
             reasons=(ReasonCode.INVOICE_NOT_PAYABLE,),
             account_id=None,
             variance_bps=None,
+            payable_cents=None,
         )
 
     escalation_reasons: list[ReasonCode] = []
@@ -253,17 +372,8 @@ def decide(
     if invoice.amount.cents > AUTO_APPROVAL_LIMIT_CENTS:
         escalation_reasons.append(ReasonCode.AMOUNT_OVER_AUTO_LIMIT)
 
-    if available_cents is not None:
-        if (
-            isinstance(available_cents, bool)
-            or not isinstance(available_cents, int)
-            or available_cents < 0
-        ):
-            raise ValueError(
-                f"available_cents must be a non-negative integer, got {available_cents!r}"
-            )
-        if invoice.amount.cents > available_cents:
-            escalation_reasons.append(ReasonCode.INSUFFICIENT_FUNDS)
+    if available_cents is not None and invoice.amount.cents > available_cents:
+        escalation_reasons.append(ReasonCode.INSUFFICIENT_FUNDS)
 
     human_reasons: list[ReasonCode] = []
     if resolution.kind is ResolutionKind.AMBIGUOUS:
@@ -278,6 +388,7 @@ def decide(
             reasons=reasons,
             account_id=None,
             variance_bps=variance_bps,
+            payable_cents=None,
         )
     if human_reasons:
         return Decision(
@@ -285,12 +396,112 @@ def decide(
             reasons=reasons,
             account_id=None,
             variance_bps=variance_bps,
+            payable_cents=None,
         )
     return Decision(
         action=Action.PAY,
         reasons=(),
         account_id=resolution.account_id,
         variance_bps=variance_bps,
+        payable_cents=None,
+    )
+
+
+def decide_utility(
+    invoice: Invoice,
+    bill: UtilityBill,
+    resolution: AccountResolution,
+    recent_paid_cents: tuple[int, ...],
+    reference_cents: int,
+    today: date,
+    available_cents: int,
+) -> Decision:
+    """Evaluate utility invoice deterministically according to billing windows and enrollments."""
+    if (
+        available_cents is None
+        or isinstance(available_cents, bool)
+        or not isinstance(available_cents, int)
+        or available_cents < 0
+    ):
+        raise ValueError(f"available_cents must be a non-negative integer, got {available_cents!r}")
+
+    if invoice.status is InvoiceStatus.PAID:
+        return Decision(
+            action=Action.ALREADY_PAID,
+            reasons=(),
+            account_id=None,
+            variance_bps=None,
+            payable_cents=None,
+        )
+    if invoice.status is not InvoiceStatus.RECEIVED:
+        return Decision(
+            action=Action.ESCALATE,
+            reasons=(ReasonCode.INVOICE_NOT_PAYABLE,),
+            account_id=None,
+            variance_bps=None,
+            payable_cents=None,
+        )
+
+    escalation_reasons: list[ReasonCode] = []
+
+    if invoice.amount.currency != UTILITY_CURRENCY:
+        escalation_reasons.append(ReasonCode.CURRENCY_NOT_SUPPORTED)
+
+    payable_cents: int | None = None
+    if today <= bill.due_date_1:
+        payable_cents = invoice.amount.cents
+    elif bill.due_date_2 is not None and bill.due_date_1 < today <= bill.due_date_2:
+        payable_cents = bill.amount_due_2.cents if bill.amount_due_2 is not None else None
+    else:
+        escalation_reasons.append(ReasonCode.BILL_OVERDUE)
+
+    if payable_cents is not None:
+        if payable_cents > UTILITY_AUTO_APPROVAL_LIMIT_CENTS:
+            escalation_reasons.append(ReasonCode.AMOUNT_OVER_AUTO_LIMIT)
+
+        if len(recent_paid_cents) > 0:
+            if (
+                payable_cents * len(recent_paid_cents) * 100
+                > sum(recent_paid_cents) * UTILITY_USUAL_CAP_PCT
+            ):
+                escalation_reasons.append(ReasonCode.AMOUNT_ABOVE_USUAL)
+        else:
+            if payable_cents * 100 > reference_cents * UTILITY_USUAL_CAP_PCT:
+                escalation_reasons.append(ReasonCode.AMOUNT_ABOVE_USUAL)
+
+        if payable_cents > available_cents:
+            escalation_reasons.append(ReasonCode.INSUFFICIENT_FUNDS)
+
+    human_reasons: list[ReasonCode] = []
+    if resolution.kind is ResolutionKind.NONE:
+        if not resolution.candidate_ids:
+            escalation_reasons.append(ReasonCode.CUSTOMER_REF_MISMATCH)
+        else:
+            human_reasons.append(ReasonCode.NO_VERIFIED_ACCOUNT)
+
+    reasons = tuple(escalation_reasons + human_reasons)
+    if escalation_reasons:
+        return Decision(
+            action=Action.ESCALATE,
+            reasons=reasons,
+            account_id=None,
+            variance_bps=None,
+            payable_cents=None,
+        )
+    if human_reasons:
+        return Decision(
+            action=Action.REQUEST_HUMAN_INPUT,
+            reasons=reasons,
+            account_id=None,
+            variance_bps=None,
+            payable_cents=None,
+        )
+    return Decision(
+        action=Action.PAY,
+        reasons=(),
+        account_id=resolution.account_id,
+        variance_bps=None,
+        payable_cents=payable_cents,
     )
 
 
@@ -313,6 +524,12 @@ class ExtractedInvoice:
     currency: str
     total_amount: str
     document_text: str
+    issuer_cuit: str = ""
+    customer_ref: str = ""
+    billing_period: str = ""
+    due_date_1: str = ""
+    due_date_2: str = ""
+    amount_due_2: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +541,7 @@ class IntakeAssessment:
     vendor_id: str | None
     po_number: str | None
     amount: Money | None
+    utility_bill: UtilityBill | None = None
 
 
 def parse_amount_cents(text: str) -> int:
@@ -397,6 +615,8 @@ def assess_intake(
     vendor_id: str | None,
     po: PurchaseOrder | None,
     po_already_invoiced: bool,
+    vendor_kind: InvoiceKind = InvoiceKind.B2B,
+    bill_period_already_invoiced: bool = False,
 ) -> IntakeAssessment:
     """Assess an extracted invoice candidate deterministically."""
     if not extraction.is_invoice:
@@ -419,6 +639,105 @@ def assess_intake(
             vendor_id=None,
             po_number=None,
             amount=None,
+        )
+
+    if vendor_kind == InvoiceKind.UTILITY:
+        cust_ref = extraction.customer_ref.strip()
+        period = extraction.billing_period.strip()
+        d1_str = extraction.due_date_1.strip()
+        d2_str = extraction.due_date_2.strip()
+        a2_str = extraction.amount_due_2.strip()
+
+        if not cust_ref or not period or not d1_str:
+            return IntakeAssessment(
+                outcome=IntakeOutcome.REJECTED,
+                reasons=(ReasonCode.DOCUMENT_UNREADABLE,),
+                vendor_id=None,
+                po_number=None,
+                amount=None,
+            )
+
+        try:
+            d1 = date.fromisoformat(d1_str)
+        except (ValueError, TypeError):
+            return IntakeAssessment(
+                outcome=IntakeOutcome.REJECTED,
+                reasons=(ReasonCode.DOCUMENT_UNREADABLE,),
+                vendor_id=None,
+                po_number=None,
+                amount=None,
+            )
+
+        has_d2 = bool(d2_str)
+        has_a2 = bool(a2_str)
+        if has_d2 != has_a2:
+            return IntakeAssessment(
+                outcome=IntakeOutcome.REJECTED,
+                reasons=(ReasonCode.DOCUMENT_UNREADABLE,),
+                vendor_id=None,
+                po_number=None,
+                amount=None,
+            )
+
+        d2: date | None = None
+        money_2: Money | None = None
+        if has_d2 and has_a2:
+            try:
+                d2 = date.fromisoformat(d2_str)
+                cents_2 = parse_amount_cents(a2_str)
+                money_2 = Money(cents=cents_2, currency=currency_norm)
+            except (ValueError, TypeError):
+                return IntakeAssessment(
+                    outcome=IntakeOutcome.REJECTED,
+                    reasons=(ReasonCode.DOCUMENT_UNREADABLE,),
+                    vendor_id=None,
+                    po_number=None,
+                    amount=None,
+                )
+            if d2 < d1 or cents_2 < cents:
+                return IntakeAssessment(
+                    outcome=IntakeOutcome.REJECTED,
+                    reasons=(ReasonCode.DOCUMENT_UNREADABLE,),
+                    vendor_id=None,
+                    po_number=None,
+                    amount=None,
+                )
+
+        if vendor_id is None:
+            return IntakeAssessment(
+                outcome=IntakeOutcome.REJECTED,
+                reasons=(ReasonCode.VENDOR_UNKNOWN,),
+                vendor_id=None,
+                po_number=None,
+                amount=money,
+            )
+
+        bill = UtilityBill(
+            invoice_id="",
+            customer_ref=cust_ref,
+            billing_period=period,
+            due_date_1=d1,
+            due_date_2=d2,
+            amount_due_2=money_2,
+        )
+
+        if bill_period_already_invoiced:
+            return IntakeAssessment(
+                outcome=IntakeOutcome.ACCEPTED_FOR_REVIEW,
+                reasons=(ReasonCode.BILL_PERIOD_ALREADY_INVOICED,),
+                vendor_id=vendor_id,
+                po_number=None,
+                amount=money,
+                utility_bill=bill,
+            )
+
+        return IntakeAssessment(
+            outcome=IntakeOutcome.ACCEPTED,
+            reasons=(),
+            vendor_id=vendor_id,
+            po_number=None,
+            amount=money,
+            utility_bill=bill,
         )
 
     if vendor_id is None:
