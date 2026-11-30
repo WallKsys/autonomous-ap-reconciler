@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, Final
 
 SYSTEM_PROMPT = """\
 You are an autonomous accounts-payable analyst. Each run handles exactly one invoice: reconcile it \
@@ -73,3 +74,44 @@ never a CBU or alias.
 set `is_invoice` to false.
 - Never add or deduce information not present in the document.
 """
+
+MCP_TOOL_DESCRIPTIONS: Final[Mapping[str, str]] = {
+    "ingest_invoice_pdf": (
+        "Ingest an invoice PDF already present in the inbox folder. Receives only the filename of "
+        "a file in the inbox. Validates vendor registration and records the invoice in RECEIVED "
+        "status. This tool never executes payment. Re-ingesting the same file returns the original "
+        "intake with replayed=true without invoking the extractor again."
+    ),
+    "list_invoices": (
+        "Read-only tool to list invoices filtered by status view (ALL, OPEN, PAID, NEEDS_REVIEW) "
+        "up to limit."
+    ),
+    "get_invoice_status": (
+        "Read-only tool to inspect the current state, kind, amounts, due dates, review tickets, "
+        "and masked payment receipt of an invoice by ID."
+    ),
+    "get_cash_balance": (
+        "Read-only tool to retrieve current operating account cash balances across currencies."
+    ),
+    "pay_invoice": (
+        "Request reconciliation and payment for an invoice. This is a request, not an order: "
+        "the core runs reconciliation and decides whether to execute payment or escalate. "
+        "The final_status will be PAID, PENDING_HUMAN_INPUT (a human must select destination), "
+        "or IN_REVIEW (escalated with reason codes). Amounts and destination accounts are always "
+        "determined by the transactional core, never by the caller. Repeating this call on an "
+        "invoice no longer in RECEIVED records a single step without invoking the LLM, does not "
+        "pay twice, and returns the current status."
+    ),
+    "get_audit_trail": (
+        "Read-only tool to read the complete audit trail of an invoice rebuilt strictly from the "
+        "database, including intake origin, agent runs, review tickets, and balanced ledger "
+        "entries. Account numbers are always masked and document text is omitted."
+    ),
+}
+
+MCP_PARAM_DESCRIPTIONS: Final[Mapping[str, str]] = {
+    "document_ref": "PDF filename inside the inbox folder",
+    "view": "Filter invoices by status view: ALL, OPEN, PAID, or NEEDS_REVIEW",
+    "limit": "Maximum number of invoices to return (1-50)",
+    "invoice_id": "Invoice identifier in format INV-XXX",
+}

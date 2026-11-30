@@ -186,6 +186,23 @@ class CashBalance:
     available_cents: int
 
 
+@dataclass(frozen=True, slots=True)
+class PaidReceipt:
+    payment_id: str
+    account_id: str
+    masked_destination: str
+    amount_cents: int
+    currency: str
+
+
+@dataclass(frozen=True, slots=True)
+class InvoiceStatusView:
+    invoice: Invoice
+    utility_bill: UtilityBill | None
+    review_reason_codes: tuple[str, ...]
+    receipt: PaidReceipt | None
+
+
 MAX_DOCUMENT_BYTES: Final[int] = 5_000_000
 MAX_EXTRACTION_ATTEMPTS: Final[int] = 3
 
@@ -374,7 +391,47 @@ class APService:
         return self._repo.list_cash_balances()
 
     def list_invoices(self, view: str = "ALL", limit: int = 20) -> list[dict[str, Any]]:
+        if view not in {"ALL", "OPEN", "PAID", "NEEDS_REVIEW"}:
+            raise ValueError(f"unknown view: {view}")
         return self._repo.list_invoices(view=view, limit=limit)
+
+    def invoice_status(self, invoice_id: str) -> InvoiceStatusView:
+        invoice = self.get_invoice(invoice_id)
+        utility_bill: UtilityBill | None = None
+        if invoice.kind == InvoiceKind.UTILITY:
+            utility_bill = self._repo.get_utility_bill(invoice_id)
+
+        codes: tuple[str, ...] = ()
+        if invoice.status in (InvoiceStatus.PENDING_HUMAN_INPUT, InvoiceStatus.IN_REVIEW):
+            review_reason, _ = self._repo.get_review(invoice_id)
+            if review_reason:
+                codes = tuple(c for c in review_reason.split(",") if c)
+
+        receipt: PaidReceipt | None = None
+        if invoice.status == InvoiceStatus.PAID:
+            payments = self._repo.list_payments(invoice_id)
+            if payments:
+                p = payments[-1]
+                acc: VendorAccount | Enrollment | None = self._repo.get_account(
+                    p.account_id
+                ) or self._repo.get_enrollment(p.account_id)
+                if acc is None:
+                    raise ApplicationError(f"destination account {p.account_id} not found")
+                masked = acc.masked_cbu if isinstance(acc, VendorAccount) else acc.masked_reference
+                receipt = PaidReceipt(
+                    payment_id=p.payment_id,
+                    account_id=p.account_id,
+                    masked_destination=masked,
+                    amount_cents=p.amount_cents,
+                    currency=p.currency,
+                )
+
+        return InvoiceStatusView(
+            invoice=invoice,
+            utility_bill=utility_bill,
+            review_reason_codes=codes,
+            receipt=receipt,
+        )
 
     def check_policy(self, invoice_id: str) -> Decision:
         return self._evaluate(self.get_invoice(invoice_id))[1]
