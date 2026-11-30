@@ -85,6 +85,21 @@ uv run python -m app.cli audit INV-001 --json --db ap.db
 Si no se pasa `--db`, se usa `AP_DB_PATH` y, si tampoco está, `./ap.db`. Códigos de salida: `0` OK,
 `1` error de uso o de datos, `2` factura inexistente.
 
+## Usalo desde cualquier host MCP
+
+Exponé el sistema como un servidor MCP estándar sobre stdio (`app/mcp_server.py`) para que Claude Code, el MCP Inspector o cualquier cliente MCP pueda ingerir facturas, consultar saldos y solicitar su pago:
+
+```bash
+uv run python -m app.cli init-db && uv run python -m app.cli seed
+mkdir -p inbox && cp tests/fixtures/invoices/acme-po110-ok.pdf inbox/
+claude mcp add ap-mcp -- uv run --directory "$PWD" python -m app.mcp_server --llm fake
+# en Claude Code: "ingest acme-po110-ok.pdf from the inbox and pay it, then show the balance"
+```
+
+Aclaraciones:
+- Con `--llm claude-code`, el run interno lanza su propio `claude -p` aislado ($0 extra, más lento).
+- El host decide *qué* tool llamar, pero el core transaccional decide *si* se paga.
+
 ## Evals
 
 ```bash

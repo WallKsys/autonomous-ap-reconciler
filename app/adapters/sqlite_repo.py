@@ -33,9 +33,9 @@ from app.domain import (
 )
 
 
-def connect(path: str) -> sqlite3.Connection:
+def connect(path: str, *, check_same_thread: bool = True) -> sqlite3.Connection:
     """Open a connection with FKs on, explicit transactions, and the schema applied if missing."""
-    conn = sqlite3.connect(path, isolation_level=None)
+    conn = sqlite3.connect(path, isolation_level=None, check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     exists = conn.execute(
@@ -71,6 +71,22 @@ def load_seed(
 
 def _dumps(value: dict[str, Any]) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+_SQL_LIST_INVOICES_ALL = (
+    "SELECT i.invoice_id, i.kind, v.legal_name, i.amount_cents, i.currency, i.status "
+    "FROM invoices i JOIN vendors v ON i.vendor_id = v.vendor_id ORDER BY i.invoice_id ASC LIMIT ?"
+)
+_SQL_LIST_INVOICES_STATUS = (
+    "SELECT i.invoice_id, i.kind, v.legal_name, i.amount_cents, i.currency, i.status "
+    "FROM invoices i JOIN vendors v ON i.vendor_id = v.vendor_id WHERE i.status = ? "
+    "ORDER BY i.invoice_id ASC LIMIT ?"
+)
+_SQL_LIST_INVOICES_NEEDS_REVIEW = (
+    "SELECT i.invoice_id, i.kind, v.legal_name, i.amount_cents, i.currency, i.status "
+    "FROM invoices i JOIN vendors v ON i.vendor_id = v.vendor_id "
+    "WHERE i.status IN ('PENDING_HUMAN_INPUT', 'IN_REVIEW') ORDER BY i.invoice_id ASC LIMIT ?"
+)
 
 
 def _invoice(row: sqlite3.Row) -> Invoice:
@@ -662,3 +678,30 @@ class SqliteRepository:
             )
         except sqlite3.IntegrityError as exc:
             raise DuplicateRecord(f"invoice write rejected by constraint: {exc}") from exc
+
+    def list_invoices(
+        self,
+        *,
+        view: str = "ALL",
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        if view == "OPEN":
+            rows = self._conn.execute(_SQL_LIST_INVOICES_STATUS, ("RECEIVED", limit)).fetchall()
+        elif view == "PAID":
+            rows = self._conn.execute(_SQL_LIST_INVOICES_STATUS, ("PAID", limit)).fetchall()
+        elif view == "NEEDS_REVIEW":
+            rows = self._conn.execute(_SQL_LIST_INVOICES_NEEDS_REVIEW, (limit,)).fetchall()
+        else:
+            rows = self._conn.execute(_SQL_LIST_INVOICES_ALL, (limit,)).fetchall()
+
+        return [
+            {
+                "invoice_id": row[0],
+                "kind": row[1],
+                "vendor_name": row[2],
+                "amount_cents": row[3],
+                "currency": row[4],
+                "status": row[5],
+            }
+            for row in rows
+        ]

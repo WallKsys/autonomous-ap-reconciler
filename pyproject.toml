@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=2.14.0",
+    "mcp>=2.3,<3",
     "pydantic>=2.7,<3",
 ]
 

@@ -17,6 +17,7 @@ ALLOWED_FILES: frozenset[str] = frozenset(
         "app/domain.py",
         "app/application.py",
         "app/cli.py",
+        "app/mcp_server.py",
         "app/adapters/__init__.py",
         "app/adapters/schema.sql",
         "app/adapters/seed.sql",
@@ -136,12 +137,17 @@ def _check_module_import_allowed(file_module: str, target: str) -> bool:
             return False
         if target == "app" or target.startswith("app."):
             return True
+        if file_module == "app.adapters.mcp_client" and top == "mcp":
+            return True
         if top in {"pydantic", "anthropic"}:
             return True
         return top in sys.stdlib_module_names
 
-    if file_module == "app.cli" or file_module == "evals" or file_module.startswith("evals."):
+    if file_module == "app.mcp_server":
         return True
+
+    if file_module == "app.cli" or file_module == "evals" or file_module.startswith("evals."):
+        return top != "mcp"
 
     return False
 
@@ -333,3 +339,25 @@ def test_no_print_outside_entrypoints() -> None:
             if is_print_name or is_builtin_print:
                 violations.append(f"{rel}:{node.lineno}: print() call not allowed")
     assert not violations, "print() outside entrypoints:\n" + "\n".join(violations)
+
+
+@pytest.mark.safety
+def test_architecture_mcp_import_confined() -> None:
+    allowed_rel_paths = {"app/mcp_server.py", "app/adapters/mcp_client.py"}
+    violations: list[str] = []
+    for rel, path in _iter_python_files():
+        if rel in allowed_rel_paths:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top == "mcp":
+                        violations.append(f"{rel}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    top = node.module.split(".")[0]
+                    if top == "mcp":
+                        violations.append(f"{rel}:{node.lineno}: from {node.module} import ...")
+    assert not violations, "mcp imported outside allowed modules:\n" + "\n".join(violations)

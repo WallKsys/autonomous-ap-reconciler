@@ -82,6 +82,21 @@ uv run python -m app.cli audit INV-001 --json --db ap.db
 `--db` falls back to `AP_DB_PATH`, then `./ap.db`. Exit codes: `0` OK, `1` usage or data error,
 `2` invoice not found.
 
+## Use it from any MCP host
+
+Expose the system as a standard Model Context Protocol (MCP) server over stdio (`app/mcp_server.py`) so Claude Code, the MCP Inspector, or any MCP client can ingest invoices, check balances, and trigger reconciliation:
+
+```bash
+uv run python -m app.cli init-db && uv run python -m app.cli seed
+mkdir -p inbox && cp tests/fixtures/invoices/acme-po110-ok.pdf inbox/
+claude mcp add ap-mcp -- uv run --directory "$PWD" python -m app.mcp_server --llm fake
+# in Claude Code: "ingest acme-po110-ok.pdf from the inbox and pay it, then show the balance"
+```
+
+Note:
+- With `--llm claude-code`, the internal run spawns its own isolated `claude -p` ($0 extra, slower).
+- The host decides *what* tool to call, but the transactional core decides *whether* payment is executed.
+
 ## Evals
 
 ```bash

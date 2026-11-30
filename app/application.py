@@ -257,6 +257,12 @@ class Repository(Protocol):
         review_payload: dict[str, Any] | None,
         updated_at: str,
     ) -> None: ...
+    def list_invoices(
+        self,
+        *,
+        view: str = "ALL",
+        limit: int = 20,
+    ) -> list[dict[str, Any]]: ...
 
 
 def _sha256(text: str) -> str:
@@ -366,6 +372,9 @@ class APService:
 
     def cash_balances(self) -> list[CashBalance]:
         return self._repo.list_cash_balances()
+
+    def list_invoices(self, view: str = "ALL", limit: int = 20) -> list[dict[str, Any]]:
+        return self._repo.list_invoices(view=view, limit=limit)
 
     def check_policy(self, invoice_id: str) -> Decision:
         return self._evaluate(self.get_invoice(invoice_id))[1]
