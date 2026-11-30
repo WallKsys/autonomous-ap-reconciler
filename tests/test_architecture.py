@@ -27,6 +27,8 @@ ALLOWED_FILES: frozenset[str] = frozenset(
         "app/agent/tools.py",
         "app/agent/orchestrator.py",
         "app/agent/prompts.py",
+        "app/agent/assistant.py",
+        "app/adapters/mcp_client.py",
         "evals/__init__.py",
         "evals/cases.json",
         "evals/run_evals.py",

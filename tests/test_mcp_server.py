@@ -18,7 +18,12 @@ import pytest
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 
-from app.adapters.llm_client import DocumentExtractor, Extraction, build_extractor
+from app.adapters.llm_client import (
+    DocumentExtractor,
+    Extraction,
+    PolicyFollowingFakeLLM,
+    build_extractor,
+)
 from app.adapters.sqlite_repo import SqliteRepository, connect, load_seed
 from app.agent.orchestrator import LLMClient, LLMResponse, ToolCall
 from app.agent.prompts import MCP_TOOL_DESCRIPTIONS
@@ -280,7 +285,6 @@ def test_inbox_path_traversal_rejected_without_extractor(tmp_path: Path) -> None
     load_seed(conn)
     service = APService(SqliteRepository(conn), SystemClock())
     spy_extractor = _SpyExtractor(build_extractor("fake"))
-    from app.adapters.llm_client import PolicyFollowingFakeLLM
 
     server = create_server(service, PolicyFollowingFakeLLM(), spy_extractor, inbox)
 
@@ -515,7 +519,6 @@ def test_internal_error_is_generic_envelope(tmp_path: Path) -> None:
     shutil.copy(FIXTURES / "acme-po110-ok.pdf", inbox / "acme-po110-ok.pdf")
 
     service = _FailingService(sentinel)
-    from app.adapters.llm_client import PolicyFollowingFakeLLM
 
     server = create_server(
         service,  # type: ignore[arg-type]
@@ -702,7 +705,6 @@ def test_error_messages_never_include_exception_text(
     conn = connect(":memory:", check_same_thread=False)
     load_seed(conn)
     service = APService(SqliteRepository(conn), SystemClock())
-    from app.adapters.llm_client import PolicyFollowingFakeLLM
 
     server = create_server(service, PolicyFollowingFakeLLM(), build_extractor("fake"), inbox)
 
@@ -784,4 +786,41 @@ def test_receipts_are_masked_and_keyless(tmp_path: Path) -> None:
     svc = APService(SqliteRepository(conn), SystemClock())
     with pytest.raises(ValueError):
         svc.list_invoices(view="BOGUS")
+    conn.close()
+
+
+@pytest.mark.safety
+def test_symlink_loop_in_inbox_rejected_without_extractor(tmp_path: Path) -> None:
+    """Criterion 15 (Agregado D): symlink loop in inbox returns INVALID_INPUT."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+
+    # Create loop: loop.pdf -> loop.pdf
+    loop_file = inbox / "loop.pdf"
+    loop_file.symlink_to("loop.pdf")
+
+    conn = connect(":memory:", check_same_thread=False)
+    load_seed(conn)
+    service = APService(SqliteRepository(conn), SystemClock())
+
+    class SpyExtractor:
+        calls = 0
+
+        def extract(self, pdf: bytes, filename: str) -> Extraction:
+            self.calls += 1
+            raise AssertionError("Extractor should not be called")
+
+    spy = SpyExtractor()
+    server = create_server(service, PolicyFollowingFakeLLM(), spy, inbox)
+
+    async def _test() -> None:
+        async with Client(server) as client:
+            res = await client.call_tool("ingest_invoice_pdf", {"document_ref": "loop.pdf"})
+            data = _extract_data(res)
+            assert data["ok"] is False
+            assert data["error"]["code"] == "INVALID_INPUT"
+            assert data["error"]["message"] == "cannot access document"
+            assert spy.calls == 0
+
+    asyncio.run(_test())
     conn.close()

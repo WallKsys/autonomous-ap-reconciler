@@ -25,6 +25,7 @@ from app.application import (
     APService,
     DocumentExtractor,
     NotFound,
+    PaidReceipt,
 )
 from app.cli import (
     BACKENDS,
@@ -44,6 +45,16 @@ _INVOICE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^INV-\d{3}$")
 
 def _success(data: Any) -> dict[str, Any]:
     return {"ok": True, "data": data, "error": None}
+
+
+def _receipt_json(receipt: PaidReceipt) -> dict[str, Any]:
+    return {
+        "payment_id": receipt.payment_id,
+        "account_id": receipt.account_id,
+        "masked_destination": receipt.masked_destination,
+        "amount_cents": receipt.amount_cents,
+        "currency": receipt.currency,
+    }
 
 
 def _error(code: str, message: str, *, retryable: bool = False) -> dict[str, Any]:
@@ -144,7 +155,7 @@ def create_server(
                 pdf_path = (inbox_dir / document_ref).resolve()
                 if not pdf_path.is_relative_to(resolved_inbox):
                     return _error("INVALID_INPUT", "invalid document_ref")
-            except OSError:
+            except (OSError, RuntimeError):
                 return _error("INVALID_INPUT", "cannot access document")
 
             try:
@@ -153,7 +164,7 @@ def create_server(
                 if pdf_path.stat().st_size > MAX_DOCUMENT_BYTES:
                     return _error("INVALID_INPUT", "document exceeds size limit")
                 pdf_bytes = pdf_path.read_bytes()
-            except OSError:
+            except (OSError, RuntimeError):
                 return _error("INVALID_INPUT", "cannot access document")
 
             receipt = service.ingest_document(pdf_bytes, filename=document_ref, extractor=extractor)
@@ -243,14 +254,7 @@ def create_server(
                 data["review_reason_codes"] = list(status_view.review_reason_codes)
 
             if status_view.receipt is not None:
-                r = status_view.receipt
-                data["receipt"] = {
-                    "payment_id": r.payment_id,
-                    "account_id": r.account_id,
-                    "masked_destination": r.masked_destination,
-                    "amount_cents": r.amount_cents,
-                    "currency": r.currency,
-                }
+                data["receipt"] = _receipt_json(status_view.receipt)
 
             return _success(data)
 
@@ -307,17 +311,10 @@ def create_server(
                 max_run_tokens=MAX_RUN_TOKENS,
             )
 
-            receipt_data: dict[str, Any] | None = None
             status_view = service.invoice_status(invoice_id)
-            if status_view.receipt is not None:
-                r = status_view.receipt
-                receipt_data = {
-                    "payment_id": r.payment_id,
-                    "account_id": r.account_id,
-                    "masked_destination": r.masked_destination,
-                    "amount_cents": r.amount_cents,
-                    "currency": r.currency,
-                }
+            receipt_data = (
+                _receipt_json(status_view.receipt) if status_view.receipt is not None else None
+            )
 
             return _success(
                 {

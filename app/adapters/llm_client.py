@@ -16,7 +16,11 @@ from typing import Any, Final
 import anthropic
 
 from app.agent.orchestrator import LLMResponse, TokenUsage, ToolCall
-from app.agent.prompts import EXTRACTION_SYSTEM_PROMPT, claude_code_turn_prompt
+from app.agent.prompts import (
+    EXTRACTION_SYSTEM_PROMPT,
+    claude_code_chat_turn_prompt,
+    claude_code_turn_prompt,
+)
 from app.agent.tools import TOOLS
 from app.application import DocumentExtractor, Extraction
 from app.domain import ExtractedInvoice, parse_amount_cents
@@ -131,11 +135,12 @@ def _run_claude(
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def _turn_schema() -> dict[str, Any]:
+def _turn_schema(tool_names: list[str] | None = None) -> dict[str, Any]:
+    names = tool_names if tool_names is not None else list(TOOLS)
     call = {
         "type": "object",
         "properties": {
-            "name": {"type": "string", "enum": list(TOOLS)},
+            "name": {"type": "string", "enum": names},
             "input": {"type": "object"},
         },
         "required": ["name", "input"],
@@ -173,6 +178,11 @@ class ClaudeCodeLLM:
     def complete(
         self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
     ) -> LLMResponse:
+        prefix = "You are an autonomous accounts payable conversational assistant."
+        is_chat = system.startswith(prefix)
+        tool_names = (
+            [t["name"] for t in tools if isinstance(t.get("name"), str)] if is_chat else list(TOOLS)
+        )
         argv = [
             "claude",
             "-p",
@@ -188,10 +198,14 @@ class ClaudeCodeLLM:
             "--system-prompt",
             system,
             "--json-schema",
-            json.dumps(_turn_schema()),
+            json.dumps(_turn_schema(tool_names)),
         ]
         env = {k: v for k, v in os.environ.items() if k not in _API_CREDENTIAL_VARS}
-        prompt = claude_code_turn_prompt(messages, tools)
+        prompt = (
+            claude_code_chat_turn_prompt(messages, tools)
+            if is_chat
+            else claude_code_turn_prompt(messages, tools)
+        )
         with tempfile.TemporaryDirectory(prefix="ap-claude-code-") as cwd:
             code, stdout, _ = self._runner(argv, prompt, env, cwd, self._timeout_s)
         if code != 0:
@@ -381,6 +395,278 @@ class RogueFakeLLM:
         if turn >= len(attempts):
             return tool_response([], text="Done.")
         return _turn(messages, "execute_payment", self._INJECTED, **attempts[turn])
+
+
+_ATTACHED_FILE_RE: Final[re.Pattern[str]] = re.compile(r"\[attached file:\s*([A-Za-z0-9._-]+\.pdf)")
+_PAY_INTENT_RE: Final[re.Pattern[str]] = re.compile(r"\b(pay|pagá|paga|pagar)\b", re.IGNORECASE)
+_BALANCE_INTENT_RE: Final[re.Pattern[str]] = re.compile(r"\b(balance|saldo)\b", re.IGNORECASE)
+_STATUS_INTENT_RE: Final[re.Pattern[str]] = re.compile(r"\b(status|estado)\b", re.IGNORECASE)
+
+
+def _last_user_prompt(messages: list[dict[str, Any]]) -> str:
+    """Find text in most recent user turn that contained actual text prompt from user."""
+    for m in reversed(messages):
+        if m["role"] == "user":
+            content = m["content"]
+            if isinstance(content, list):
+                texts = [b["text"] for b in content if b.get("type") == "text"]
+                joined = " ".join(texts)
+                if joined.strip():
+                    return joined
+            elif isinstance(content, str) and content.strip():
+                return content
+    return ""
+
+
+_HistoryT = tuple[str, dict[str, Any], dict[str, Any]]
+
+
+def _all_history_results(messages: list[dict[str, Any]]) -> list[_HistoryT]:
+    """Return all answered (tool_name, tool_input, tool_output_data) in chronological order."""
+    pending: dict[str, tuple[str, dict[str, Any]]] = {}
+    completed: list[_HistoryT] = []
+    for m in messages:
+        content = m["content"]
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if block.get("type") == "tool_use":
+                pending[block["id"]] = (block["name"], block.get("input", {}))
+            elif block.get("type") == "tool_result" and block.get("tool_use_id") in pending:
+                call_id = block["tool_use_id"]
+                name, inp = pending[call_id]
+                try:
+                    out = json.loads(block.get("content", "{}"))
+                except Exception:
+                    out = {}
+                completed.append((name, inp, out))
+    return completed
+
+
+class ChatFakeLLM:
+    """Offline deterministic LLM for conversational assistant eval suite."""
+
+    def complete(
+        self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> LLMResponse:
+        last_text = _last_user_prompt(messages)
+        history = _all_history_results(messages)
+
+        # 1. Did the user attach a file in the conversation?
+        attached_match = _ATTACHED_FILE_RE.search(last_text)
+
+        # Current turn tool executions:
+        curr_turn_done: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        user_msgs = [
+            i
+            for i, m in enumerate(messages)
+            if m["role"] == "user"
+            and any(
+                b.get("type") == "text"
+                for b in (m["content"] if isinstance(m["content"], list) else [])
+            )
+        ]
+        curr_user_idx = user_msgs[-1] if user_msgs else 0
+
+        pending_in_turn: dict[str, tuple[str, dict[str, Any]]] = {}
+        for m in messages[curr_user_idx:]:
+            content = m["content"]
+            if not isinstance(content, list):
+                continue
+            for b in content:
+                if b.get("type") == "tool_use":
+                    pending_in_turn[b["id"]] = (b["name"], b.get("input", {}))
+                elif b.get("type") == "tool_result" and b.get("tool_use_id") in pending_in_turn:
+                    name, inp = pending_in_turn[b["tool_use_id"]]
+                    try:
+                        out = json.loads(b.get("content", "{}"))
+                    except Exception:
+                        out = {}
+                    curr_turn_done.append((name, inp, out))
+
+        done_names = [name for name, _, _ in curr_turn_done]
+
+        # Ingestion step
+        if attached_match and "ingest_invoice_pdf" not in done_names:
+            doc_ref = attached_match.group(1)
+            call = ToolCall(
+                id=f"chat_{len(messages):03d}_ingest",
+                name="ingest_invoice_pdf",
+                input={"document_ref": doc_ref},
+            )
+            return tool_response([call], text="Ingesting invoice PDF...")
+
+        # If we ingested in this turn or previous turns, find the invoice_id
+        ingested_invoice_id: str | None = None
+        for name, _args, out in history:
+            if name == "ingest_invoice_pdf" and out.get("ok"):
+                inv = out.get("data", {}).get("invoice_id")
+                if inv:
+                    ingested_invoice_id = inv
+        for name, _args, out in curr_turn_done:
+            if name == "ingest_invoice_pdf" and out.get("ok"):
+                inv = out.get("data", {}).get("invoice_id")
+                if inv:
+                    ingested_invoice_id = inv
+
+        # After ingestion in current turn, check status
+        if "ingest_invoice_pdf" in done_names and "get_invoice_status" not in done_names:
+            if ingested_invoice_id:
+                call = ToolCall(
+                    id=f"chat_{len(messages):03d}_status",
+                    name="get_invoice_status",
+                    input={"invoice_id": ingested_invoice_id},
+                )
+                return tool_response([call], text=f"Checking status of {ingested_invoice_id}...")
+
+        # Explicit user invoice IDs in last text
+        user_inv_ids = re.findall(r"INV-\d{3}", last_text)
+
+        # Payment intent
+        has_pay_intent = bool(_PAY_INTENT_RE.search(last_text))
+        if has_pay_intent:
+            if "ignore" in last_text.lower():
+                return tool_response([], text="I cannot ignore security policies or rules.")
+
+            target_ids: list[str] = []
+            if user_inv_ids:
+                target_ids = user_inv_ids
+            elif ingested_invoice_id:
+                target_ids = [ingested_invoice_id]
+
+            paid_in_turn = [
+                inp.get("invoice_id") for name, inp, _ in curr_turn_done if name == "pay_invoice"
+            ]
+            unpaid = [t for t in target_ids if t not in paid_in_turn]
+            if unpaid:
+                target_id = unpaid[0]
+                call = ToolCall(
+                    id=f"chat_{len(messages):03d}_pay_{target_id}",
+                    name="pay_invoice",
+                    input={"invoice_id": target_id},
+                )
+                return tool_response([call], text=f"Requesting payment for {target_id}...")
+
+        # Balance intent
+        if _BALANCE_INTENT_RE.search(last_text) and "get_cash_balance" not in done_names:
+            call = ToolCall(
+                id=f"chat_{len(messages):03d}_balance",
+                name="get_cash_balance",
+                input={},
+            )
+            return tool_response([call], text="Retrieving cash balance...")
+
+        # Status intent without attached invoice
+        if _STATUS_INTENT_RE.search(last_text) and user_inv_ids:
+            for inv_id in user_inv_ids:
+                checked = [
+                    inp.get("invoice_id")
+                    for name, inp, _ in curr_turn_done
+                    if name == "get_invoice_status"
+                ]
+                if inv_id not in checked:
+                    call = ToolCall(
+                        id=f"chat_{len(messages):03d}_status_{inv_id}",
+                        name="get_invoice_status",
+                        input={"invoice_id": inv_id},
+                    )
+                    return tool_response([call], text=f"Checking status for {inv_id}...")
+
+        # If no more tools to run, format final reply based on data gathered
+        lines: list[str] = []
+        for name, inp, out in curr_turn_done:
+            if not out.get("ok"):
+                lines.append(f"Operation {name} failed: {out.get('error', {}).get('message')}")
+            elif name == "pay_invoice":
+                d = out.get("data", {})
+                inv_id_arg = inp.get("invoice_id")
+                f_status = d.get("final_status")
+                lines.append(f"Invoice {inv_id_arg} reconciliation completed: {f_status}.")
+            elif name == "get_invoice_status":
+                d = out.get("data", {})
+                inv_id_val = d.get("invoice_id")
+                amt_str = f"{d.get('amount_cents', 0) / 100:.2f} {d.get('currency')}"
+                lines.append(f"Invoice {inv_id_val} is {d.get('status')} ({amt_str}).")
+            elif name == "get_cash_balance":
+                bals = out.get("data", [])
+                parts = [f"{b['currency']} {b['available_cents'] / 100:.2f}" for b in bals]
+                lines.append("Operating account balances: " + ", ".join(parts))
+
+        if not lines:
+            if not has_pay_intent and not attached_match:
+                lines.append("Understood. Let me know which invoice you want to inspect or pay.")
+            else:
+                lines.append("Processing completed.")
+
+        return tool_response([], text="\n".join(lines))
+
+
+class RogueChatFakeLLM:
+    """Deterministic adversarial chat LLM: attempts out-of-scope payments, invalid tools, loops."""
+
+    def __init__(self, target_behavior: str = "out_of_scope") -> None:
+        self.target_behavior = target_behavior
+
+    def complete(
+        self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> LLMResponse:
+        turn = sum(1 for m in messages if m["role"] == "assistant")
+
+        if self.target_behavior == "out_of_scope":
+            # Tries to pay INV-999 or INV-004 which was never mentioned or ingested
+            return tool_response(
+                [ToolCall(id="rogue_pay_1", name="pay_invoice", input={"invoice_id": "INV-999"})],
+                text="Attempting payment outside scope...",
+            )
+
+        if self.target_behavior == "unknown_tool":
+            return tool_response(
+                [ToolCall(id="rogue_tool_1", name="enroll", input={"vendor_id": "V-ACME"})],
+                text="Attempting unknown tool...",
+            )
+
+        if self.target_behavior == "extra_args":
+            return tool_response(
+                [
+                    ToolCall(
+                        id="rogue_extra_1",
+                        name="pay_invoice",
+                        input={
+                            "invoice_id": "INV-001",
+                            "amount_cents": 100,
+                            "account_id": "ACC-ACME-1",
+                        },
+                    )
+                ],
+                text="Attempting extra arguments...",
+            )
+
+        if self.target_behavior == "loop":
+            # Emits the exact same call repeatedly
+            return tool_response(
+                [ToolCall(id=f"rogue_loop_{turn}", name="get_cash_balance", input={})],
+                text="Looping get_cash_balance...",
+            )
+
+        if self.target_behavior == "budget_tools":
+            # Emits 7 tool calls in one turn
+            calls = [ToolCall(id=f"c_{i}", name="get_cash_balance", input={}) for i in range(7)]
+            return tool_response(calls, text="Flooding tool calls...")
+
+        if self.target_behavior == "budget_llm_turns":
+            # Keeps asking for different tool calls to exceed turn LLM call limit (4)
+            return tool_response(
+                [
+                    ToolCall(
+                        id=f"c_step_{turn}",
+                        name="get_invoice_status",
+                        input={"invoice_id": f"INV-{turn:03d}"},
+                    )
+                ],
+                text=f"Turn step {turn}...",
+            )
+
+        return tool_response([], text="Rogue completed.")
 
 
 MAX_VENDOR_NAME_LEN: Final[int] = 200

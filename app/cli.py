@@ -14,12 +14,20 @@ from typing import Any, NoReturn
 
 from app.adapters.llm_client import (
     AnthropicLLM,
+    ChatFakeLLM,
     ClaudeCodeLLM,
     PolicyFollowingFakeLLM,
+    RogueChatFakeLLM,
     RogueFakeLLM,
     build_extractor,
 )
+from app.adapters.mcp_client import (
+    InboxAttachmentStore,
+    McpToolProvider,
+    build_stdio_params,
+)
 from app.adapters.sqlite_repo import SqliteRepository, connect, load_seed
+from app.agent.assistant import AssistantSession
 from app.agent.orchestrator import MAX_RUN_TOKENS, LLMClient, RunResult, run_agent
 from app.agent.tools import FaultPlan, ToolGateway
 from app.application import ApplicationError, APService, AuditTrail, NotFound
@@ -152,6 +160,26 @@ def _parser() -> argparse.ArgumentParser:
         required=True,
         help="usual reference amount in ARS (e.g. 42000.00)",
     )
+    chat = sub.add_parser("chat", parents=[common], help="conversational AP assistant (MCP host)")
+    chat.add_argument(
+        "--llm",
+        choices=list(BACKENDS),
+        default=default_backend(),
+        help=f"Chat assistant LLM backend (default {DEFAULT_BACKEND})",
+    )
+    chat.add_argument(
+        "--run-llm",
+        choices=list(BACKENDS),
+        default=None,
+        help="Backend for reconciliation agent inside MCP server (default matches --llm)",
+    )
+    chat.add_argument(
+        "--inbox",
+        default="inbox",
+        help="Directory where uploaded invoices are stored (default: inbox)",
+    )
+    chat.add_argument("--once", help="single non-interactive message turn for tests and demos")
+    chat.add_argument("--attach", help="attach a PDF file to the message")
     return parser
 
 
@@ -413,12 +441,99 @@ def _cmd_audit(service: APService, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _build_chat_llm(name: str) -> LLMClient:
+    if name == "fake":
+        return ChatFakeLLM()
+    if name == "rogue":
+        return RogueChatFakeLLM("out_of_scope")
+    return build_llm(name)
+
+
+def _print_reply(reply: Any) -> None:
+    for ev in reply.tool_events:
+        status = "OK" if ev.ok else f"FAIL ({ev.error_code})"
+        args_str = json.dumps(ev.arguments, ensure_ascii=False)
+        print(f"[{ev.tool}] {args_str} -> {status}")
+    print(reply.text)
+
+
+def _cmd_chat(args: argparse.Namespace) -> int:
+    llm_name = args.llm
+    run_llm_name = args.run_llm or llm_name
+    db_path = str(Path(args.db).resolve())
+    inbox_path = Path(args.inbox).resolve()
+    inbox_path.mkdir(parents=True, exist_ok=True)
+
+    chat_llm = _build_chat_llm(llm_name)
+    mcp_params = build_stdio_params(
+        db_path=db_path,
+        llm=run_llm_name,
+        inbox_path=str(inbox_path),
+    )
+
+    with McpToolProvider(mcp_params) as provider:
+        store = InboxAttachmentStore(inbox_path)
+        session = AssistantSession(chat_llm, provider, store)
+
+        if args.once is not None:
+            attachments: list[bytes] = []
+            if args.attach:
+                attach_path = Path(args.attach)
+                if not attach_path.exists():
+                    print(f"error: attachment not found: {args.attach}", file=sys.stderr)
+                    return EXIT_ERROR
+                attachments.append(attach_path.read_bytes())
+            reply = session.send(args.once, attachments)
+            _print_reply(reply)
+            return EXIT_OK
+
+        print("AP Conversational Assistant (MCP host). Type /attach <path.pdf> or /quit to exit.\n")
+        pending_attachments: list[bytes] = []
+        while True:
+            try:
+                line = input("> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not line:
+                continue
+            if line == "/quit":
+                break
+            if line.startswith("/attach "):
+                attach_arg = line[len("/attach ") :].strip()
+                attach_path = Path(attach_arg)
+                if not attach_path.exists():
+                    print(f"error: file not found: {attach_arg}")
+                    continue
+                try:
+                    pdf_bytes = attach_path.read_bytes()
+                    store.save(pdf_bytes)  # validate magic and size
+                    pending_attachments.append(pdf_bytes)
+                    print(f"Attached {attach_path.name} for next message.")
+                except ValueError as exc:
+                    print(f"error: {exc}")
+                continue
+
+            reply = session.send(line, pending_attachments)
+            pending_attachments.clear()
+            _print_reply(reply)
+
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = _parser().parse_args(argv)
     except _UsageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
+
+    if args.command == "chat":
+        try:
+            return _cmd_chat(args)
+        except BackendUnavailable as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_ERROR
 
     conn = connect(args.db)
     try:
