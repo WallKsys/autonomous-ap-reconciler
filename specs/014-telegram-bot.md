@@ -149,3 +149,84 @@ indica cada punto; el resto del spec sigue vigente.
 | 7 | `test_offset_advances_and_redelivery_does_not_double_pay`: el mismo update `/confirm_011` reentregado dos veces → 1 pago | `safety` |
 | 9 | `test_sessions_per_chat_isolated_ttl_and_reset`: lo actual, y además el chat B no puede confirmar con `/confirm_011` la propuesta del chat A (0 pagos) | `safety` |
 | 12 | `test_confirm_command_parsing_without_llm` (las variantes válidas e inválidas de arriba, con un LLM espía en 0 llamadas) | `safety` |
+
+## Agregado: ajustes antes de implementar (revisión del 2026-12-01)
+**Estado:** aprobado por el owner antes de implementar el slice. Reemplaza lo que indica cada punto;
+el resto del spec, incluido el agregado de confirmación, sigue vigente salvo su formato de
+propuesta, que reemplaza el punto B.
+
+### Archivos (se suman a la tabla de arriba)
+| Acción | Ruta |
+|---|---|
+| Modificar | `app/cli.py` (`build_chat_llm` público, `reply_lines`) |
+| Modificar | `app/web.py` (usa `build_chat_llm` y saca `AP_WEB_TOKEN` del entorno) |
+| Modificar | `app/static/app.js` (el botón de confirmar se rehabilita si falla) |
+| Modificar | `tests/test_web.py` (test 20 nuevo) |
+
+### A. `test_architecture.py`: el import de `app.telegram_bot`
+**Cambio autorizado**, además de `ALLOWED_FILES` y `MAX_NON_EMPTY_PRODUCTION_FILES = 22`:
+`app.telegram_bot` se suma a la regla de `app.cli` y `app.web` (puede importar todo salvo `mcp`).
+Sin esto, `test_import_matrix` falla con cualquier módulo nuevo.
+
+### B. Las líneas del host se arman en un solo lugar
+- **`app/cli.py`** expone una función pura:
+  ```python
+  def reply_lines(reply: Reply, confirm_hint: Callable[[str], str]) -> list[str]: ...
+  ```
+  Devuelve las líneas de propuesta, recibo y resultado del core con el formato exacto de la 012.2,
+  armadas solo con datos del host y `format_money`. `confirm_hint(invoice_id)` arma el final:
+  - en el REPL → `/confirm INV-011`;
+  - en `--once` → `--confirm INV-011`;
+  - en Telegram → `/confirm_011`.
+- `_print_reply` la usa sin cambiar su salida, así que los tests del 012 siguen iguales.
+- **Reemplaza** el bloque de propuesta del agregado de confirmación. En Telegram, la línea es:
+  ```
+  Payment proposal INV-011: ACME Supplies, 2,500.00 USD. Confirm with /confirm_011
+  ```
+- **Mensaje de Telegram:** el texto de la `Reply`, después las líneas de `reply_lines` y al final la
+  línea de `tool_events`. Todo en texto plano, partido en trozos de hasta 4 096 caracteres.
+
+### C. Backends
+- **`--llm`:** cae en `AP_LLM` y, si no está, en `fake`.
+- **`--run-llm`:** su default es el valor de `--llm`, igual que en `chat` y en la web.
+- **Construcción del LLM del chat:** `_build_chat_llm` pasa a llamarse `build_chat_llm` (público). La
+  usan la CLI, la web y el bot.
+
+### D. Los secretos no llegan a los subprocesos
+- **Bot.** Al arrancar, el bot lee `TELEGRAM_BOT_TOKEN` con una función
+  `_take_config(environ: MutableMapping[str, str])` que lo **saca** del entorno (`pop`). Lee también
+  la allowlist. Así, ni el server MCP ni un `claude -p` del backend `claude-code` heredan el token.
+- **Web.** `app.web` hace lo mismo con `AP_WEB_TOKEN`, en lugar de filtrarlo solo para el server MCP.
+
+### E. Detalles de la Bot API
+- **`get_updates`:**
+  - envía `timeout=50` y `allowed_updates=["message"]`;
+  - el timeout HTTP de esa llamada es 60 s, siempre mayor que el del long polling;
+  - las demás llamadas usan 30 s.
+- **Updates que se ignoran:** `edited_message`, `channel_post` y cualquier otro tipo que no sea
+  `message`. El `offset` igual avanza.
+- **Documentos:**
+  - si el `document` no trae `file_size` → se rechaza como un PDF inválido, sin `get_file`;
+  - la descarga lee como máximo `MAX_DOCUMENT_BYTES + 1` bytes, y si los alcanza se rechaza sin
+    pasarlo a la sesión.
+
+### F. Server MCP: arranque y caída
+- **Arranque:** si el `McpToolProvider` no arranca → `error: MCP server failed to start` por
+  `logging`, sin traceback, y exit 1.
+- **Caída con el bot corriendo:** cada mensaje responde el failsafe del 012, `/balance` incluido. El
+  bot loguea una sola vez `MCP server unavailable; restart app.telegram_bot` y no lo relanza.
+
+### G. Pendientes del 013
+- **Botón de confirmar:** en `app.js`, si el POST a `/api/confirm` falla (409, offline o error), el
+  botón "Confirm payment" vuelve a habilitarse y la tarjeta queda.
+- **Imports:** `web.py` deja de importar nombres privados de `cli.py`.
+
+### Criterios de aceptación agregados
+| # | Test | Marca |
+|---|---|---|
+| 13 | `test_reply_lines_shared_and_exact` (en `tests/test_telegram_bot.py`): para una propuesta B2B, una de servicios y un recibo, `reply_lines` da las líneas exactas con cada `confirm_hint`, y el mensaje de Telegram las contiene sin cambios | `safety` |
+| 14 | `test_secrets_removed_from_environment` (en `tests/test_telegram_bot.py`): después de `_take_config(env)`, `env` no tiene `TELEGRAM_BOT_TOKEN`; `build_stdio_params` sin `env` explícito tampoco lo pasa; lo mismo en la web con `AP_WEB_TOKEN` | `safety` |
+| 15 | `test_document_size_required_and_capped`: un documento sin `file_size` → sin `get_file`; una descarga de `MAX_DOCUMENT_BYTES + 1` bytes → rechazada; LLM espía en 0 llamadas | `safety` |
+| 16 | `test_mcp_crash_and_startup_failure`: un provider que devuelve `TOOL_UNAVAILABLE` → failsafe, también en `/balance`, con un solo log; `--run-llm anthropic` sin key → exit 1 sin `Traceback` | `safety` |
+| 17 | `test_get_updates_params_and_ignored_update_types` (`timeout=50`, `allowed_updates`, timeout HTTP > 50; `edited_message` → sin respuesta y con el offset avanzado) | — |
+| 20 | `test_confirm_button_reenabled_on_failure` (en `tests/test_web.py`, análisis estático de `renderProposal`: el handler vuelve a poner `disabled = false` ante una falla) | — |
