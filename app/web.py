@@ -28,7 +28,7 @@ from app.agent.assistant import AssistantSession, Reply, ToolProvider
 from app.agent.orchestrator import LLMClient
 from app.agent.prompts import ASSISTANT_FAILSAFE_REPLY
 from app.application import MAX_DOCUMENT_BYTES
-from app.cli import BackendUnavailable, _build_chat_llm, format_money
+from app.cli import BackendUnavailable, build_chat_llm, format_money
 
 logger = logging.getLogger(__name__)
 
@@ -467,7 +467,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="app.web")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8765, type=int)
-    parser.add_argument("--token", default=os.getenv("AP_WEB_TOKEN"))
+    parser.add_argument("--token", default=os.environ.pop("AP_WEB_TOKEN", None))
     parser.add_argument("--public-host", action="append", default=[])
     parser.add_argument("--db", default=os.getenv("AP_DB_PATH") or "./ap.db")
     parser.add_argument("--inbox", default=os.getenv("AP_INBOX_DIR") or "./inbox")
@@ -485,14 +485,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        llm = _build_chat_llm(args.llm)
+        llm = build_chat_llm(args.llm)
     except BackendUnavailable:
         logger.error("error: chat backend unavailable")
         return 1
     with ExitStack() as stack:
         try:
-            env = {key: value for key, value in os.environ.items() if key != "AP_WEB_TOKEN"}
-            params = build_stdio_params(args.db, args.run_llm or args.llm, args.inbox, env=env)
+            params = build_stdio_params(args.db, args.run_llm or args.llm, args.inbox)
             provider = stack.enter_context(McpToolProvider(params))
             provider.list_tools()
         except Exception:

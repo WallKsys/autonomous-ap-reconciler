@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -443,7 +444,7 @@ def _cmd_audit(service: APService, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _build_chat_llm(name: str) -> LLMClient:
+def build_chat_llm(name: str) -> LLMClient:
     if name == "fake":
         return ChatFakeLLM()
     if name == "rogue":
@@ -451,26 +452,22 @@ def _build_chat_llm(name: str) -> LLMClient:
     return build_llm(name)
 
 
-def _print_reply(reply: Reply, *, once: bool = False) -> None:
-    for ev in reply.tool_events:
-        status = "OK" if ev.ok else f"FAIL ({ev.error_code})"
-        args_str = json.dumps(ev.arguments, ensure_ascii=False)
-        print(f"[{ev.tool}] {args_str} -> {status}")
-    print(reply.text)
-
+def reply_lines(reply: Reply, confirm_hint: Callable[[str], str]) -> list[str]:
+    lines: list[str] = []
     for p in reply.proposals:
         details = f"{p.vendor_name}, {format_money(p.amount_cents, p.currency)}"
         if p.kind == InvoiceKind.UTILITY:
             details += f", customer {p.masked_customer_ref}, due {p.due_date_1}"
-        confirm_cmd = f"--confirm {p.invoice_id}" if once else f"/confirm {p.invoice_id}"
-        print(f"Payment proposal {p.invoice_id}: {details}. Confirm with {confirm_cmd}")
+        lines.append(
+            f"Payment proposal {p.invoice_id}: {details}. Confirm with {confirm_hint(p.invoice_id)}"
+        )
 
     if reply.payment_result is not None:
         receipt = reply.payment_result.get("receipt")
         if isinstance(receipt, dict):
             amount_str = format_money(int(receipt["amount_cents"]), str(receipt["currency"]))
             dest = receipt["masked_destination"]
-            print(f"Receipt {receipt['payment_id']}: {amount_str} to {dest}")
+            lines.append(f"Receipt {receipt['payment_id']}: {amount_str} to {dest}")
         else:
             inv_id = reply.payment_result.get("invoice_id")
             if not inv_id:
@@ -479,7 +476,19 @@ def _print_reply(reply: Reply, *, once: bool = False) -> None:
                         inv_id = ev.arguments.get("invoice_id")
                         break
             final_status = reply.payment_result.get("final_status", "UNKNOWN")
-            print(f"Core result {inv_id}: {final_status}")
+            lines.append(f"Core result {inv_id}: {final_status}")
+    return lines
+
+
+def _print_reply(reply: Reply, *, once: bool = False) -> None:
+    for ev in reply.tool_events:
+        status = "OK" if ev.ok else f"FAIL ({ev.error_code})"
+        args_str = json.dumps(ev.arguments, ensure_ascii=False)
+        print(f"[{ev.tool}] {args_str} -> {status}")
+    print(reply.text)
+    command = "--confirm" if once else "/confirm"
+    for line in reply_lines(reply, lambda invoice_id: f"{command} {invoice_id}"):
+        print(line)
 
 
 def _cmd_chat(args: argparse.Namespace) -> int:
@@ -489,7 +498,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
     inbox_path = Path(args.inbox).resolve()
     inbox_path.mkdir(parents=True, exist_ok=True)
 
-    chat_llm = _build_chat_llm(llm_name)
+    chat_llm = build_chat_llm(llm_name)
     mcp_params = build_stdio_params(
         db_path=db_path,
         llm=run_llm_name,

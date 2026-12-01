@@ -548,3 +548,14 @@ def test_mcp_crash_returns_failsafe_and_startup_failure_exits(
     )
     assert "error: MCP server failed to start" in caplog.text
     assert "Traceback" not in caplog.text + capfd.readouterr().err
+
+
+def test_confirm_button_reenabled_on_failure():
+    script = static_script("app.js")
+    card = re.search(r"^function renderProposal\(p\) \{\n(.*?)^\}", script, re.M | re.S)[1]
+    assert re.search(
+        r'await api\("/api/confirm".*?\bcatch\s*\([^)]*\)\s*\{[^}]*'
+        r"\bbutton\.disabled\s*=\s*false\b",
+        card,
+        re.S,
+    )

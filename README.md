@@ -117,6 +117,26 @@ Sharing the access URL with its token grants access to request and confirm payme
 has no network connection, the installed shell shows an offline message. If MCP stops while the
 web app is running, chat fails closed until you restart `app.web`.
 
+## Use it from Telegram
+
+1. Create a bot with **@BotFather** and set `TELEGRAM_BOT_TOKEN` in your environment.
+2. Start with a placeholder allowlist such as `AP_TELEGRAM_ALLOWED_CHAT_IDS=0` and run
+   `uv run python -m app.telegram_bot`. Send `/start` in the bot's private chat. The terminal
+   logs `unauthorized chat_id=<id>`.
+3. Put that ID in `AP_TELEGRAM_ALLOWED_CHAT_IDS` and restart the bot. To allow more private
+   chats, separate their IDs with commas.
+
+Attach a demo PDF of up to 5 MB with the caption “pay this invoice.” Review the proposal and
+send the command it shows, such as `/confirm_011`. You can also send `/confirm INV-011`.
+`/balance` shows your operating balances and `/reset` clears the conversation and its pending
+proposals. Sessions expire after 30 minutes of inactivity. If MCP goes down, restart
+`app.telegram_bot`. The bot uses long polling, so it needs only outbound access to Telegram.
+
+Messages and PDFs pass through Telegram's servers. Use the fictional PDFs in
+`tests/fixtures/invoices/` for the demo. Sending real invoices means accepting that exposure.
+The bot keeps conversation history in memory. The configured model backend processes assistant
+requests, and the default `fake` backend runs locally.
+
 ## Evals
 
 ```bash

@@ -120,6 +120,26 @@ Compartir la URL con el token da acceso para pedir y confirmar pagos. Si se cort
 la app instalada muestra un aviso de que está sin red. Si se cae MCP mientras corre la web, el
 chat queda en modo seguro hasta que reinicies `app.web`.
 
+## Usalo desde Telegram
+
+1. Creá un bot con **@BotFather** y definí `TELEGRAM_BOT_TOKEN` en el entorno.
+2. Arrancá con una lista provisoria como `AP_TELEGRAM_ALLOWED_CHAT_IDS=0` y ejecutá
+   `uv run python -m app.telegram_bot`. Mandá `/start` en el chat privado del bot. La terminal
+   registra `unauthorized chat_id=<id>`.
+3. Poné ese ID en `AP_TELEGRAM_ALLOWED_CHAT_IDS` y reiniciá el bot. Para habilitar otros chats
+   privados, separá sus IDs con comas.
+
+Adjuntá un PDF de demo de hasta 5 MB con el texto «pagá esta factura». Revisá la propuesta y
+mandá el comando que indica, por ejemplo `/confirm_011`. También podés usar `/confirm INV-011`.
+`/balance` muestra los saldos operativos y `/reset` borra la conversación y sus propuestas
+pendientes. Las sesiones vencen tras 30 minutos de inactividad. Si se cae MCP, reiniciá
+`app.telegram_bot`. El bot usa long polling y le alcanza con una conexión saliente a Telegram.
+
+Los mensajes y PDFs pasan por los servidores de Telegram. Para la demo, usá los PDFs ficticios
+de `tests/fixtures/invoices/`. Enviar facturas reales implica aceptar esa exposición. El bot
+mantiene el historial en memoria. El backend de modelo configurado procesa los pedidos del
+asistente y el backend predeterminado `fake` corre localmente.
+
 ## Evals
 
 ```bash

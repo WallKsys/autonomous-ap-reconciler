@@ -19,6 +19,7 @@ ALLOWED_FILES: frozenset[str] = frozenset(
         "app/cli.py",
         "app/mcp_server.py",
         "app/web.py",
+        "app/telegram_bot.py",
         "app/static/index.html",
         "app/static/app.js",
         "app/static/sw.js",
@@ -50,7 +51,7 @@ INIT_FILES: frozenset[str] = frozenset(
     }
 )
 
-MAX_NON_EMPTY_PRODUCTION_FILES = 21
+MAX_NON_EMPTY_PRODUCTION_FILES = 22
 
 DOMAIN_ALLOWED_STDLIB: frozenset[str] = frozenset(
     {"__future__", "dataclasses", "enum", "typing", "datetime"}
@@ -154,7 +155,9 @@ def _check_module_import_allowed(file_module: str, target: str) -> bool:
     if file_module == "app.mcp_server":
         return True
 
-    if file_module in {"app.cli", "app.web", "evals"} or file_module.startswith("evals."):
+    if file_module in {"app.cli", "app.web", "app.telegram_bot", "evals"} or file_module.startswith(
+        "evals."
+    ):
         return top != "mcp"
 
     return False

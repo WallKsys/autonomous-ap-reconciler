@@ -101,7 +101,13 @@ function renderProposal(p) {
   button.type = "button";
   button.addEventListener("click", () => perform(async () => {
     button.disabled = true;
-    const reply = await api("/api/confirm", { session_id: sessionId, invoice_id: p.invoice_id });
+    let reply;
+    try {
+      reply = await api("/api/confirm", { session_id: sessionId, invoice_id: p.invoice_id });
+    } catch (error) {
+      button.disabled = false;
+      throw error;
+    }
     renderReply(reply);
   }));
   card.append(button);
