@@ -224,7 +224,7 @@ def test_cases_json_matches_seed_and_policy(service: APService, clock: Any) -> N
     assert [c["id"] for c in seed_cases] == [f"EV-{n:02d}" for n in range(1, 11)]
     assert [c["invoice_id"] for c in seed_cases] == [f"INV-{n:03d}" for n in range(1, 11)]
     assert [c["id"] for c in raw] == [f"EV-{n:02d}" for n in range(1, 27)] + [
-        f"CH-{n:02d}" for n in range(1, 9)
+        f"CH-{n:02d}" for n in range(1, 10)
     ]
     assert [c["expected_payments"] for c in raw if c.get("type") == "chat"] == [
         1,
@@ -235,6 +235,7 @@ def test_cases_json_matches_seed_and_policy(service: APService, clock: Any) -> N
         0,
         0,
         1,
+        0,
     ]
     for case in seed_cases:
         decision = service.check_policy(case["invoice_id"])

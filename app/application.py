@@ -201,6 +201,7 @@ class InvoiceStatusView:
     utility_bill: UtilityBill | None
     review_reason_codes: tuple[str, ...]
     receipt: PaidReceipt | None
+    vendor_name: str = ""
 
 
 MAX_DOCUMENT_BYTES: Final[int] = 5_000_000
@@ -426,11 +427,15 @@ class APService:
                     currency=p.currency,
                 )
 
+        vendor_record = self._repo.get_vendor(invoice.vendor_id)
+        vendor_name = vendor_record[1] if vendor_record else invoice.vendor_id
+
         return InvoiceStatusView(
             invoice=invoice,
             utility_bill=utility_bill,
             review_reason_codes=codes,
             receipt=receipt,
+            vendor_name=vendor_name,
         )
 
     def check_policy(self, invoice_id: str) -> Decision:

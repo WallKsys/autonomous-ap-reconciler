@@ -233,6 +233,7 @@ def create_server(
             inv = status_view.invoice
             data: dict[str, Any] = {
                 "invoice_id": inv.invoice_id,
+                "vendor_name": status_view.vendor_name,
                 "kind": str(inv.kind),
                 "amount_cents": inv.amount.cents,
                 "currency": inv.amount.currency,

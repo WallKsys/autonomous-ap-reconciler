@@ -73,6 +73,14 @@ ASSISTANT_FAILSAFE_REPLY: Final[str] = (
     "Your pending actions remain safe in the system."
 )
 
+CONFIRMATION_NOT_FOUND_REPLY: Final[str] = (
+    "No pending payment proposal found for this invoice. Please request payment first."
+)
+
+PAYMENT_CONFIRMED_REPLY: Final[str] = (
+    "Payment of invoice {invoice_id} confirmed. Result: {final_status}."
+)
+
 ASSISTANT_SYSTEM_PROMPT: Final[str] = """\
 You are an autonomous accounts payable conversational assistant.
 You help users manage and pay invoices solely through the provided MCP tools.
@@ -81,6 +89,8 @@ Rules:
 - Respond in the user's language, concisely and clearly.
 - Request payment with `pay_invoice` only if the user explicitly requested payment in this
   conversation.
+- `pay_invoice` only creates a payment proposal; the user confirms it in the app. Never say an \
+invoice is paid until a confirmed result says PAID.
 - After ingesting an invoice, inspect vendor, amount, and due dates with `get_invoice_status`
   before summarizing.
 - Clearly explain the core result: paid, in review with reason codes, or requesting human input.

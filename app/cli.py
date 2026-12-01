@@ -175,11 +175,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     chat.add_argument(
         "--inbox",
-        default="inbox",
-        help="Directory where uploaded invoices are stored (default: inbox)",
+        default=os.environ.get("AP_INBOX_DIR", "inbox"),
+        help="Directory where uploaded invoices are stored (default: AP_INBOX_DIR or inbox)",
     )
     chat.add_argument("--once", help="single non-interactive message turn for tests and demos")
     chat.add_argument("--attach", help="attach a PDF file to the message")
+    chat.add_argument("--confirm", help="confirm payment for invoice ID or 'attached'")
     return parser
 
 
@@ -471,7 +472,14 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         inbox_path=str(inbox_path),
     )
 
-    with McpToolProvider(mcp_params) as provider:
+    try:
+        provider_ctx = McpToolProvider(mcp_params)
+        provider = provider_ctx.__enter__()
+    except Exception:
+        print("error: MCP server failed to start", file=sys.stderr)
+        return EXIT_ERROR
+
+    try:
         store = InboxAttachmentStore(inbox_path)
         session = AssistantSession(chat_llm, provider, store)
 
@@ -485,6 +493,25 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                 attachments.append(attach_path.read_bytes())
             reply = session.send(args.once, attachments)
             _print_reply(reply)
+
+            if args.confirm is not None:
+                confirm_target = args.confirm
+                if confirm_target == "attached":
+                    # resolve to the invoice ingested in this turn
+                    attached_id = ""
+                    if reply.proposals:
+                        attached_id = reply.proposals[0].invoice_id
+                    else:
+                        for ev in reply.tool_events:
+                            if ev.tool == "ingest_invoice_pdf" and ev.ok:
+                                # Look up in session scope
+                                for sid in session.scope:
+                                    attached_id = sid
+                    confirm_target = attached_id
+
+                confirm_reply = session.confirm(confirm_target)
+                _print_reply(confirm_reply)
+
             return EXIT_OK
 
         print("AP Conversational Assistant (MCP host). Type /attach <path.pdf> or /quit to exit.\n")
@@ -499,6 +526,11 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                 continue
             if line == "/quit":
                 break
+            if line.startswith("/confirm "):
+                inv_to_confirm = line[len("/confirm ") :].strip()
+                confirm_reply = session.confirm(inv_to_confirm)
+                _print_reply(confirm_reply)
+                continue
             if line.startswith("/attach "):
                 attach_arg = line[len("/attach ") :].strip()
                 attach_path = Path(attach_arg)
@@ -518,7 +550,9 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             pending_attachments.clear()
             _print_reply(reply)
 
-    return EXIT_OK
+        return EXIT_OK
+    finally:
+        provider_ctx.__exit__(None, None, None)
 
 
 def main(argv: list[str] | None = None) -> int:

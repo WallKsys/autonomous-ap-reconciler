@@ -363,3 +363,47 @@ def test_architecture_mcp_import_confined() -> None:
                     if top == "mcp":
                         violations.append(f"{rel}:{node.lineno}: from {node.module} import ...")
     assert not violations, "mcp imported outside allowed modules:\n" + "\n".join(violations)
+
+
+@pytest.mark.safety
+def test_assistant_module_has_no_adapter_or_mcp_imports() -> None:
+    """Spec 012.1 Acceptance Test 11: app/agent/assistant.py purity."""
+    path = REPO_ROOT / "app" / "agent" / "assistant.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    forbidden_modules = {
+        "mcp",
+        "app.adapters",
+        "app.cli",
+        "app.mcp_server",
+        "sqlite3",
+        "anthropic",
+        "os",
+        "pathlib",
+        "subprocess",
+        "socket",
+    }
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                for f in forbidden_modules:
+                    if alias.name == f or alias.name.startswith(f + "."):
+                        violations.append(f"line {node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                for f in forbidden_modules:
+                    if node.module == f or node.module.startswith(f + "."):
+                        violations.append(f"line {node.lineno}: from {node.module} import ...")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "open":
+                violations.append(f"line {node.lineno}: call to open()")
+            elif (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "builtins"
+                and func.attr == "open"
+            ):
+                violations.append(f"line {node.lineno}: call to builtins.open()")
+
+    assert not violations, "assistant.py has forbidden imports or calls:\n" + "\n".join(violations)
