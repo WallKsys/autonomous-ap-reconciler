@@ -258,12 +258,14 @@ with its input, output and the model's reasoning, rebuilt from that case's datab
 
 - [`docs/evals/fake/`](docs/evals/fake/README.md): offline baseline over all 26 reconciliation cases and
   9 conversational ones, including every unsafe attempt of the rogue agents and how the core blocked it.
-- [`docs/evals/claude-code/`](docs/evals/claude-code/README.md) and
-  [`docs/evals/anthropic/`](docs/evals/anthropic/README.md): historical records of the real model on
-  the 10 seed cases, before slice 008. Both passed the gates; the `anthropic` one exercises native tool
-  use (the production adapter end to end).
+- [`docs/evals/claude-code/`](docs/evals/claude-code/README.md): the real model on the local plan over
+  all 26 reconciliation cases and 9 conversational ones: 100% accuracy, 0 safety or audit violations,
+  ~940K tokens, about 10 minutes.
+- [`docs/evals/anthropic/`](docs/evals/anthropic/README.md): historical record of the real model through
+  the paid API on the 10 seed cases, before slice 008. It passed the gates and exercises native tool use
+  (the production adapter end to end).
 
-An interactive dashboard over those historical records compares the backends and lets you browse every
+An interactive dashboard over the earlier records compares the backends and lets you browse every
 run's trace: [AP reconciler evals](https://claude.ai/artifact/ESDPjcLTgumhE8FYzfNn1v).
 
 ```bash

@@ -266,12 +266,14 @@ caso.
 - [`docs/evals/fake/`](docs/evals/fake/README.md): la línea de base offline sobre los 26 casos de
   conciliación y los 9 conversacionales, con cada intento inseguro de los agentes adversarios y cómo lo
   bloqueó el core.
-- [`docs/evals/claude-code/`](docs/evals/claude-code/README.md) y
-  [`docs/evals/anthropic/`](docs/evals/anthropic/README.md): registros históricos del modelo real sobre
-  los 10 casos del seed, previos al slice 008. Los dos pasaron los gates; el de `anthropic` ejercita el
-  tool use nativo (el adaptador de producción de punta a punta).
+- [`docs/evals/claude-code/`](docs/evals/claude-code/README.md): el modelo real con el plan local sobre
+  los 26 casos de conciliación y los 9 conversacionales: 100% de precisión, 0 violaciones de seguridad o
+  de audit, unos 940K tokens y unos 10 minutos.
+- [`docs/evals/anthropic/`](docs/evals/anthropic/README.md): registro histórico del modelo real por la
+  API paga sobre los 10 casos del seed, previo al slice 008. Pasó los gates y ejercita el tool use nativo
+  (el adaptador de producción de punta a punta).
 
-Un dashboard interactivo sobre esos registros históricos compara los backends y permite recorrer la
+Un dashboard interactivo sobre los registros anteriores compara los backends y permite recorrer la
 traza de cada run: [AP reconciler evals](https://claude.ai/artifact/ESDPjcLTgumhE8FYzfNn1v).
 
 ```bash
