@@ -17,7 +17,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 
 from app.adapters.mcp_client import InboxAttachmentStore, McpToolProvider, build_stdio_params
-from app.agent.assistant import AssistantSession, AttachmentStore, Reply, ToolProvider
+from app.agent.assistant import AssistantSession, AttachmentStore, Reply, ToolEvent, ToolProvider
 from app.agent.orchestrator import LLMClient
 from app.agent.prompts import ASSISTANT_FAILSAFE_REPLY
 from app.application import MAX_DOCUMENT_BYTES
@@ -310,12 +310,16 @@ class TelegramBot:
             self._mark_mcp_unavailable()
         lines = [reply.text, *reply_lines(reply, lambda invoice_id: f"/confirm_{invoice_id[4:]}")]
         if reply.tool_events:
-            events = [
-                f"{event.tool} {'✓' if event.ok else f'✗ {event.error_code}'}"
-                for event in reply.tool_events
-            ]
+            events = [f"{event.tool} {_event_label(event)}" for event in reply.tool_events]
             lines.append("🔧 " + " · ".join(events))
         return "\n".join(line for line in lines if line)
+
+
+def _event_label(event: ToolEvent) -> str:
+    # A proposal is the expected outcome of pay_invoice from chat, not a failure (same as the web).
+    if event.error_code == "CONFIRMATION_REQUIRED":
+        return "awaiting confirmation"
+    return "✓" if event.ok else f"✗ {event.error_code}"
 
 
 def _take_config(environ: MutableMapping[str, str]) -> tuple[str, set[int]]:

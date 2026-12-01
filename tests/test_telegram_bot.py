@@ -224,7 +224,8 @@ def test_e2e_pdf_with_caption_gets_paid(telegram, tmp_path, real_mcp):
     def confirm():
         assert not repo.list_all_payments()
         assert PROPOSAL + "/confirm_011" in script.messages[0].splitlines()
-        assert "CONFIRMATION_REQUIRED" in script.messages[0]
+        assert "pay_invoice awaiting confirmation" in script.messages[0]
+        assert "✗ CONFIRMATION_REQUIRED" not in script.messages[0]
         assert balance() == before
         return [update(2, "/confirm_011")]
 
@@ -573,3 +574,21 @@ def test_get_updates_params_and_ignored_update_types(telegram, tmp_path, monkeyp
 
     monkeypatch.setattr("urllib.request.urlopen", urlopen)
     assert telegram.TelegramApi(TOKEN).get_updates(10) == []
+
+
+def test_proposal_chip_reads_awaiting_confirmation(telegram, tmp_path, monkeypatch):
+    reply = Reply(
+        "Assistant text",
+        tool_events=[
+            ToolEvent("ingest_invoice_pdf", {}, True),
+            ToolEvent("pay_invoice", {}, False, "CONFIRMATION_REQUIRED"),
+            ToolEvent("get_invoice_status", {}, False, "NOT_FOUND"),
+        ],
+    )
+    monkeypatch.setattr(telegram.AssistantSession, "send", lambda *args, **kwargs: reply)
+    script = Script([update(1, "hello")])
+    run_bot(telegram, tmp_path, script)
+    assert script.messages[0].splitlines()[-1] == (
+        "🔧 ingest_invoice_pdf ✓ · pay_invoice awaiting confirmation · "
+        "get_invoice_status ✗ NOT_FOUND"
+    )
