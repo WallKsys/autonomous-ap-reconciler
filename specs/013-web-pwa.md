@@ -175,3 +175,76 @@ indica cada punto; el resto del spec sigue vigente.
 | 6 | `test_sessions_are_isolated`: lo actual, y además la sesión B no puede confirmar una propuesta de la sesión A (`CONFIRMATION_NOT_FOUND_REPLY`, 0 pagos) | `safety` |
 | 15 | `test_confirm_endpoint_guards`: sin token → 401; Origin ajeno → 403; sin JSON → 415; `invoice_id` inválido → 400; en paralelo con un `/api/chat` de la misma sesión → 409. En ningún caso hay llamadas al provider | `safety` |
 | 16 | `test_confirmation_card_uses_proposal_fields_only` (análisis estático de `app.js`: la tarjeta lee solo campos de `proposals` y usa `textContent`) | `safety` |
+
+## Agregado: ajustes antes de implementar (revisión del 2026-12-01)
+**Estado:** aprobado por el owner antes de implementar el slice. Reemplaza lo que indica cada punto;
+el resto del spec, incluido el agregado de confirmación, sigue vigente.
+
+### A. `test_architecture.py`: el import de `app.web`
+- **Problema:** la matriz de imports devuelve `False` para cualquier módulo que no conoce. Agregar
+  `app/web.py` a `ALLOWED_FILES` sin una regla hace fallar `test_import_matrix`.
+- **Cambio autorizado, además de `ALLOWED_FILES` y `MAX_NON_EMPTY_PRODUCTION_FILES = 21`:**
+  `app.web` se suma a la regla de `app.cli` y `evals` (puede importar todo salvo `mcp`).
+- `test_architecture_mcp_import_confined` no cambia: `app/web.py` no importa `mcp`, y usa
+  `McpToolProvider` y `build_stdio_params` de `app.adapters.mcp_client`.
+
+### B. Estáticos sin `__init__.py`
+- **`app/static/` no lleva `__init__.py`.** Es un namespace package. Se verificó con `uv` en este
+  repo que `importlib.resources.files("app.static")` lo lee y que el wheel de `uv_build` incluye
+  `app/static/*`.
+- `ALLOWED_FILES` suma exactamente los 6 archivos del spec.
+
+### C. Montos formateados solo en `web.py` (§3)
+`app.js` **no** formatea montos ni hace aritmética de dinero: solo muestra strings que ya vienen
+formateados. **Reemplaza** las respuestas de dos rutas:
+
+| Ruta | Respuesta |
+|---|---|
+| `GET /api/balance` | `[{"currency", "available", "paid"}]`, con strings de `format_money` |
+| `GET /api/invoices/<id>/audit` | resumen armado en `web.py`: `{"invoice_id", "status", "origin": {"filename", "outcome"} \| null, "runs": [{"run_id", "steps", "final_tool"}], "review_reasons": [...], "payment": {"payment_id", "amount", "masked_destination"} \| null}` |
+
+En el resumen de audit, `amount` sale de `format_money`. Solo `web.py` toca los centavos.
+
+### D. Reglas de `Host` y `Origin` precisas
+- **`Host`:** se compara solo el nombre, sin el puerto, en minúsculas, contra el allowlist.
+- **`Origin`:**
+  - si viene, su `host[:port]` tiene que ser exactamente igual al header `Host` del request;
+  - el esquema se ignora, porque con el túnel el navegador usa `https` y el servidor recibe `http`;
+  - `Origin: null` → 403.
+- **Tests:** el test 3 suma `Origin: https://<public-host>` con `Host: <public-host>` → permitido, y
+  `Origin: null` → 403.
+
+### E. Backends, arranque y caída del server MCP
+- **Backends:** `--run-llm` tiene como default el valor de `--llm`, igual que `chat` (spec 012).
+  `--llm` cae en `AP_LLM` y si no, en `fake`.
+- **Arranque:** si el `McpToolProvider` no arranca → `error: MCP server failed to start` por
+  `logging`, sin traceback, y exit 1.
+- **Caída del server:** si el server MCP muere con la web corriendo, cada mensaje responde el
+  failsafe del 012 (200 con `failsafe_cause: "TOOL_PROVIDER_ERROR"`). La web loguea una vez
+  `MCP server unavailable; restart app.web` y no intenta relanzarlo (fail-closed). El README lo
+  aclara.
+
+### F. Sesiones y logs
+- **Sesiones:**
+  - un lock protege el diccionario de sesiones;
+  - una sesión con un mensaje en curso nunca se descarta;
+  - si las 5 están ocupadas, `POST /api/session` → 503.
+- **Logs:** `log_message` se reemplaza por una línea `METHOD path status`, con el path **sin query
+  string**, así `session_id` nunca llega a los logs. Nunca se loguean bodies, textos de chat ni el
+  header `Authorization`.
+
+### G. Test 16 concreto
+**Reemplaza** la descripción del test 16 del agregado de confirmación:
+- `app.js` arma la tarjeta en una única función `renderProposal(p)`.
+- El test extrae el cuerpo de esa función y verifica:
+  - que todos sus accesos `p.<campo>` estén en `{invoice_id, vendor_name, kind, amount, currency,
+    masked_customer_ref, due_date_1, due_date_2, amount_due_2}`;
+  - que no lea `.text` de la respuesta;
+  - que el `invoice_id` del POST a `/api/confirm` salga de `p.invoice_id`.
+
+### Criterios de aceptación agregados (`tests/test_web.py`)
+| # | Test | Marca |
+|---|---|---|
+| 17 | `test_balance_and_audit_are_preformatted` (los montos llegan como strings `1,234.56`; `app.js` no contiene `/ 100`, `toFixed` ni `Intl.NumberFormat`) | `safety` |
+| 18 | `test_request_logs_have_no_query_or_secrets` (después de un chat y de un balance, los logs no contienen `session_id=`, el token ni el texto del mensaje) | `safety` |
+| 19 | `test_mcp_crash_returns_failsafe_and_startup_failure_exits` (un provider que devuelve `TOOL_UNAVAILABLE` → `failsafe_cause: "TOOL_PROVIDER_ERROR"`; `--run-llm anthropic` sin key → exit 1 sin `Traceback`) | `safety` |
