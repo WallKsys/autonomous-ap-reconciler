@@ -27,8 +27,9 @@ from app.adapters.mcp_client import (
     build_stdio_params,
 )
 from app.adapters.sqlite_repo import SqliteRepository, connect, load_seed
-from app.agent.assistant import AssistantSession
+from app.agent.assistant import AssistantSession, Reply
 from app.agent.orchestrator import MAX_RUN_TOKENS, LLMClient, RunResult, run_agent
+from app.agent.prompts import CONFIRMATION_NOT_FOUND_REPLY
 from app.agent.tools import FaultPlan, ToolGateway
 from app.application import ApplicationError, APService, AuditTrail, NotFound
 from app.domain import (
@@ -450,12 +451,35 @@ def _build_chat_llm(name: str) -> LLMClient:
     return build_llm(name)
 
 
-def _print_reply(reply: Any) -> None:
+def _print_reply(reply: Reply, *, once: bool = False) -> None:
     for ev in reply.tool_events:
         status = "OK" if ev.ok else f"FAIL ({ev.error_code})"
         args_str = json.dumps(ev.arguments, ensure_ascii=False)
         print(f"[{ev.tool}] {args_str} -> {status}")
     print(reply.text)
+
+    for p in reply.proposals:
+        details = f"{p.vendor_name}, {format_money(p.amount_cents, p.currency)}"
+        if p.kind == InvoiceKind.UTILITY:
+            details += f", customer {p.masked_customer_ref}, due {p.due_date_1}"
+        confirm_cmd = f"--confirm {p.invoice_id}" if once else f"/confirm {p.invoice_id}"
+        print(f"Payment proposal {p.invoice_id}: {details}. Confirm with {confirm_cmd}")
+
+    if reply.payment_result is not None:
+        receipt = reply.payment_result.get("receipt")
+        if isinstance(receipt, dict):
+            amount_str = format_money(int(receipt["amount_cents"]), str(receipt["currency"]))
+            dest = receipt["masked_destination"]
+            print(f"Receipt {receipt['payment_id']}: {amount_str} to {dest}")
+        else:
+            inv_id = reply.payment_result.get("invoice_id")
+            if not inv_id:
+                for ev in reply.tool_events:
+                    if ev.tool == "pay_invoice":
+                        inv_id = ev.arguments.get("invoice_id")
+                        break
+            final_status = reply.payment_result.get("final_status", "UNKNOWN")
+            print(f"Core result {inv_id}: {final_status}")
 
 
 def _cmd_chat(args: argparse.Namespace) -> int:
@@ -492,25 +516,23 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                     return EXIT_ERROR
                 attachments.append(attach_path.read_bytes())
             reply = session.send(args.once, attachments)
-            _print_reply(reply)
+            _print_reply(reply, once=True)
 
             if args.confirm is not None:
-                confirm_target = args.confirm
-                if confirm_target == "attached":
-                    # resolve to the invoice ingested in this turn
-                    attached_id = ""
-                    if reply.proposals:
-                        attached_id = reply.proposals[0].invoice_id
+                if args.confirm == "attached":
+                    attached_id = (
+                        reply.ingested.get(reply.attachment_refs[0])
+                        if reply.attachment_refs
+                        else None
+                    )
+                    if attached_id is None:
+                        print(CONFIRMATION_NOT_FOUND_REPLY)
                     else:
-                        for ev in reply.tool_events:
-                            if ev.tool == "ingest_invoice_pdf" and ev.ok:
-                                # Look up in session scope
-                                for sid in session.scope:
-                                    attached_id = sid
-                    confirm_target = attached_id
-
-                confirm_reply = session.confirm(confirm_target)
-                _print_reply(confirm_reply)
+                        confirm_reply = session.confirm(attached_id)
+                        _print_reply(confirm_reply, once=True)
+                else:
+                    confirm_reply = session.confirm(args.confirm)
+                    _print_reply(confirm_reply, once=True)
 
             return EXIT_OK
 

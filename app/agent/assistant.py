@@ -90,6 +90,8 @@ class Reply:
     failsafe_cause: str | None = None
     proposals: tuple[PaymentProposal, ...] = ()
     payment_result: dict[str, Any] | None = None
+    attachment_refs: tuple[str, ...] = ()
+    ingested: dict[str, str] = field(default_factory=dict)
 
 
 class AssistantSession:
@@ -169,25 +171,34 @@ class AssistantSession:
                 failsafe_cause="TOOL_PROVIDER_ERROR",
             )
 
-        if not envelope.get("ok"):
-            err_code = (
-                envelope.get("error", {}).get("code")
-                if isinstance(envelope.get("error"), dict)
-                else None
-            )
-            if err_code == "TOOL_UNAVAILABLE":
-                self._session_failsafe = True
-                return Reply(
-                    text=ASSISTANT_FAILSAFE_REPLY,
-                    tool_events=[],
-                    tokens=0,
-                    failsafe_cause="TOOL_PROVIDER_ERROR",
-                )
+        ok = bool(envelope.get("ok"))
+        err_code_val: str | None = None
+        if not ok and isinstance(envelope.get("error"), dict):
+            raw_code = envelope["error"].get("code")
+            if isinstance(raw_code, str) and raw_code:
+                err_code_val = raw_code
 
-        data = envelope.get("data")
-        final_status = (
-            str(data.get("final_status", "UNKNOWN")) if isinstance(data, dict) else "UNKNOWN"
-        )
+        if not ok and err_code_val == "TOOL_UNAVAILABLE":
+            self._session_failsafe = True
+            return Reply(
+                text=ASSISTANT_FAILSAFE_REPLY,
+                tool_events=[],
+                tokens=0,
+                failsafe_cause="TOOL_PROVIDER_ERROR",
+            )
+
+        if not ok:
+            final_status = err_code_val or "UNKNOWN"
+            payment_result: dict[str, Any] | None = None
+        else:
+            raw_data = envelope.get("data")
+            final_status = (
+                str(raw_data.get("final_status", "UNKNOWN"))
+                if isinstance(raw_data, dict)
+                else "UNKNOWN"
+            )
+            payment_result = raw_data if isinstance(raw_data, dict) else None
+
         text = PAYMENT_CONFIRMED_REPLY.format(invoice_id=invoice_id, final_status=final_status)
 
         # Update history with user confirmation and assistant response
@@ -209,12 +220,6 @@ class AssistantSession:
             }
         )
 
-        ok = bool(envelope.get("ok"))
-        err_code_val = (
-            envelope.get("error", {}).get("code")
-            if not ok and isinstance(envelope.get("error"), dict)
-            else None
-        )
         event = ToolEvent(
             tool="pay_invoice",
             arguments={"invoice_id": invoice_id},
@@ -226,7 +231,7 @@ class AssistantSession:
             text=text,
             tool_events=[event],
             tokens=0,
-            payment_result=data,
+            payment_result=payment_result,
         )
 
     def send(self, text: str, attachments: list[bytes] | None = None) -> Reply:
@@ -252,6 +257,7 @@ class AssistantSession:
 
         # Validate attachments and save
         attachment_tags: list[str] = []
+        saved_refs: list[str] = []
         for pdf in attachments:
             try:
                 doc_ref = self._attachments.save(pdf)
@@ -263,8 +269,12 @@ class AssistantSession:
                     tokens=0,
                     failsafe_cause=None,
                 )
+            saved_refs.append(doc_ref)
             kb = len(pdf) // 1024
             attachment_tags.append(f"[attached file: {doc_ref} ({kb} KB)]")
+
+        attachment_refs = tuple(saved_refs)
+        ingested_map: dict[str, str] = {}
 
         # Extract user invoice IDs into payment scope
         for m in _INVOICE_ID_RE.finditer(text):
@@ -283,7 +293,12 @@ class AssistantSession:
         try:
             available = self._tools.list_tools()
         except Exception:
-            return self._fail_turn([], "TOOL_PROVIDER_ERROR")
+            return self._fail_turn(
+                [],
+                "TOOL_PROVIDER_ERROR",
+                attachment_refs=attachment_refs,
+                ingested=ingested_map,
+            )
 
         catalog = [t for t in available if t.get("name") in ALLOWED_CHAT_TOOLS]
 
@@ -300,11 +315,21 @@ class AssistantSession:
             if self._session_tokens + turn_tokens >= self._budgets.max_session_tokens:
                 self._session_failsafe = True
                 return self._fail_turn(
-                    turn_tool_events, "SESSION_TOKEN_LIMIT_EXCEEDED", turn_tokens
+                    turn_tool_events,
+                    "SESSION_TOKEN_LIMIT_EXCEEDED",
+                    turn_tokens,
+                    attachment_refs=attachment_refs,
+                    ingested=ingested_map,
                 )
 
             if llm_calls >= self._budgets.max_llm_calls_per_turn:
-                return self._fail_turn(turn_tool_events, "LLM_CALL_LIMIT_EXCEEDED", turn_tokens)
+                return self._fail_turn(
+                    turn_tool_events,
+                    "LLM_CALL_LIMIT_EXCEEDED",
+                    turn_tokens,
+                    attachment_refs=attachment_refs,
+                    ingested=ingested_map,
+                )
 
             llm_calls += 1
             try:
@@ -314,7 +339,13 @@ class AssistantSession:
                     tools=catalog,
                 )
             except Exception:
-                return self._fail_turn(turn_tool_events, "LLM_ERROR", turn_tokens)
+                return self._fail_turn(
+                    turn_tool_events,
+                    "LLM_ERROR",
+                    turn_tokens,
+                    attachment_refs=attachment_refs,
+                    ingested=ingested_map,
+                )
 
             consumed = response.usage.total
             turn_tokens += consumed
@@ -326,7 +357,11 @@ class AssistantSession:
                 # Enmienda 012.1 Punto 3: validar juntos tool call budget y llamadas idénticas
                 if tool_calls_count + len(batch) > self._budgets.max_tool_calls_per_turn:
                     return self._fail_turn(
-                        turn_tool_events, "TOOL_CALL_LIMIT_EXCEEDED", turn_tokens
+                        turn_tool_events,
+                        "TOOL_CALL_LIMIT_EXCEEDED",
+                        turn_tokens,
+                        attachment_refs=attachment_refs,
+                        ingested=ingested_map,
                     )
 
                 temp_signatures = dict(call_signatures)
@@ -336,7 +371,11 @@ class AssistantSession:
                     temp_signatures[sig] = temp_signatures.get(sig, 0) + 1
                     if temp_signatures[sig] > self._budgets.max_identical_calls_per_turn:
                         return self._fail_turn(
-                            turn_tool_events, "IDENTICAL_CALL_LIMIT_EXCEEDED", turn_tokens
+                            turn_tool_events,
+                            "IDENTICAL_CALL_LIMIT_EXCEEDED",
+                            turn_tokens,
+                            attachment_refs=attachment_refs,
+                            ingested=ingested_map,
                         )
 
                 # Batch passes pre-execution validation: commit signatures & record message
@@ -378,7 +417,9 @@ class AssistantSession:
                         continue
 
                     try:
-                        envelope, event, proposal = self._execute_tool(c.name, c.input)
+                        envelope, event, proposal = self._execute_tool(
+                            c.name, c.input, ingested_map
+                        )
                     except Exception:
                         provider_crashed = True
                         envelope = {
@@ -441,7 +482,13 @@ class AssistantSession:
                     # Append the user response with all tool_results to maintain history invariant
                     self._messages.append({"role": "user", "content": user_result_blocks})
                     self._session_failsafe = True
-                    return self._fail_turn(turn_tool_events, "TOOL_PROVIDER_ERROR", turn_tokens)
+                    return self._fail_turn(
+                        turn_tool_events,
+                        "TOOL_PROVIDER_ERROR",
+                        turn_tokens,
+                        attachment_refs=attachment_refs,
+                        ingested=ingested_map,
+                    )
 
                 self._messages.append({"role": "user", "content": user_result_blocks})
             else:
@@ -455,10 +502,15 @@ class AssistantSession:
                     tokens=turn_tokens,
                     failsafe_cause=None,
                     proposals=tuple(created_proposals),
+                    attachment_refs=attachment_refs,
+                    ingested=ingested_map,
                 )
 
     def _execute_tool(
-        self, name: str, args: dict[str, Any]
+        self,
+        name: str,
+        args: dict[str, Any],
+        ingested_map: dict[str, str] | None = None,
     ) -> tuple[dict[str, Any], ToolEvent, PaymentProposal | None]:
         # 1. Allowlist check
         if name not in ALLOWED_CHAT_TOOLS:
@@ -594,13 +646,16 @@ class AssistantSession:
                 if isinstance(code_val, str):
                     provider_err_code = code_val
 
-        # 4. If ingest_invoice_pdf was successful, accumulate invoice_id into scope
+        # 4. If ingest_invoice_pdf was successful, accumulate invoice_id into scope and ingested map
         if name == "ingest_invoice_pdf" and ok:
             data = envelope.get("data")
             if isinstance(data, dict):
                 ingested_id = data.get("invoice_id")
                 if isinstance(ingested_id, str) and _INVOICE_ID_RE.fullmatch(ingested_id):
                     self._scope.add(ingested_id)
+                    doc_ref_arg = args.get("document_ref")
+                    if ingested_map is not None and isinstance(doc_ref_arg, str):
+                        ingested_map[doc_ref_arg] = ingested_id
 
         return (
             envelope,
@@ -608,7 +663,15 @@ class AssistantSession:
             None,
         )
 
-    def _fail_turn(self, events: list[ToolEvent], cause: str, tokens: int = 0) -> Reply:
+    def _fail_turn(
+        self,
+        events: list[ToolEvent],
+        cause: str,
+        tokens: int = 0,
+        *,
+        attachment_refs: tuple[str, ...] = (),
+        ingested: dict[str, str] | None = None,
+    ) -> Reply:
         self._messages.append(
             {"role": "assistant", "content": [{"type": "text", "text": ASSISTANT_FAILSAFE_REPLY}]}
         )
@@ -617,4 +680,6 @@ class AssistantSession:
             tool_events=events,
             tokens=tokens,
             failsafe_cause=cause,
+            attachment_refs=attachment_refs,
+            ingested=dict(ingested) if ingested is not None else {},
         )

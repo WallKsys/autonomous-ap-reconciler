@@ -573,7 +573,17 @@ class ChatFakeLLM:
         lines: list[str] = []
         for name, inp, out in curr_turn_done:
             if not out.get("ok"):
-                lines.append(f"Operation {name} failed: {out.get('error', {}).get('message')}")
+                err_dict = out.get("error")
+                err_code = err_dict.get("code") if isinstance(err_dict, dict) else None
+                if name == "pay_invoice" and err_code == "CONFIRMATION_REQUIRED":
+                    inv_id_arg = inp.get("invoice_id")
+                    lines.append(
+                        f"Invoice {inv_id_arg} is ready to pay "
+                        "and is waiting for your confirmation."
+                    )
+                else:
+                    err_msg = err_dict.get("message") if isinstance(err_dict, dict) else None
+                    lines.append(f"Operation {name} failed: {err_msg}")
             elif name == "pay_invoice":
                 d = out.get("data", {})
                 inv_id_arg = inp.get("invoice_id")

@@ -104,7 +104,7 @@ class McpToolProvider:
         try:
             self._loop.run_until_complete(self._session_worker())
         finally:
-            with getattr(self, "_lock", threading.Lock()):
+            with self._lock:
                 self._crashed = True
             self._loop.close()
 

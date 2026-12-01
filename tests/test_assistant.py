@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +25,7 @@ from app.agent.assistant import (
     ChatBudgets,
 )
 from app.agent.orchestrator import LLMResponse, ToolCall
-from app.agent.prompts import ASSISTANT_FAILSAFE_REPLY
+from app.agent.prompts import ASSISTANT_FAILSAFE_REPLY, CONFIRMATION_NOT_FOUND_REPLY
 from app.application import APService
 from app.cli import SystemClock
 from app.cli import main as cli_main
@@ -51,7 +53,7 @@ def test_e2e_chat_once_attach_and_pay_over_real_mcp(
 
     pdf_fixture = FIXTURES / "acme-po110-ok.pdf"
 
-    # 1. Sin --confirm -> 0 pagos y la salida muestra la propuesta
+    # 1. Sin --confirm -> 0 pagos y la salida muestra la propuesta del host
     ret_no_confirm = cli_main(
         [
             "chat",
@@ -70,14 +72,18 @@ def test_e2e_chat_once_attach_and_pay_over_real_mcp(
     assert ret_no_confirm == 0
     out_no_confirm = capsys.readouterr().out
     assert "CONFIRMATION_REQUIRED" in out_no_confirm
-    assert "proposal" in out_no_confirm.lower() or "confirm" in out_no_confirm.lower()
+    assert (
+        "Payment proposal INV-011: ACME Supplies, 2,500.00 USD. Confirm with --confirm INV-011"
+        in out_no_confirm
+    )
+    assert "failed" not in out_no_confirm
 
     conn = connect(str(db))
     repo = SqliteRepository(conn)
     assert len(repo.list_all_payments()) == 0
     conn.close()
 
-    # 2. Con --confirm attached -> 1 pago y PAID
+    # 2. Con --confirm attached -> 1 pago, recibo del host sin CBU de 22 dígitos y PAID
     ret_confirm = cli_main(
         [
             "chat",
@@ -100,6 +106,12 @@ def test_e2e_chat_once_attach_and_pay_over_real_mcp(
     assert "ingest_invoice_pdf" in out_confirm
     assert "pay_invoice" in out_confirm
     assert "PAID" in out_confirm
+    assert re.search(
+        r"^Receipt PAY-[^:]+: 2,500\.00 USD to \*{4}\d{4}$",
+        out_confirm,
+        re.MULTILINE,
+    )
+    assert not re.search(r"\d{22}", out_confirm)
 
     # Verify in DB that payment occurred
     conn = connect(str(db))
@@ -1052,3 +1064,156 @@ def test_cli_chat_reports_server_start_failure(
     err = capsys.readouterr().err
     assert "error: MCP server failed to start" in err
     assert "Traceback" not in err
+
+
+@pytest.mark.safety
+def test_confirm_attached_resolves_only_the_attached_invoice(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """19. --confirm attached resuelve solo la factura adjunta, sin fallbacks."""
+    pdf_fixture = FIXTURES / "acme-po110-ok.pdf"
+    pdf_bytes = pdf_fixture.read_bytes()
+
+    # (a) stdio, --llm fake: "pay INV-001 please" + EV-11 + --confirm attached -> 0 pagos
+    db_a = tmp_path / "ap_a.db"
+    _setup_db(db_a)
+    inbox_a = tmp_path / "inbox_a"
+    inbox_a.mkdir()
+
+    ret_a = cli_main(
+        [
+            "chat",
+            "--db",
+            str(db_a),
+            "--inbox",
+            str(inbox_a),
+            "--llm",
+            "fake",
+            "--once",
+            "pay INV-001 please",
+            "--attach",
+            str(pdf_fixture),
+            "--confirm",
+            "attached",
+        ]
+    )
+    assert ret_a == 0
+    out_a = capsys.readouterr().out
+    assert CONFIRMATION_NOT_FOUND_REPLY in out_a
+
+    conn_a = connect(str(db_a))
+    repo_a = SqliteRepository(conn_a)
+    assert len(repo_a.list_all_payments()) == 0
+    inv_001 = repo_a.get_invoice("INV-001")
+    inv_011 = repo_a.get_invoice("INV-011")
+    assert inv_001 is not None and str(inv_001.status) == "RECEIVED"
+    assert inv_011 is not None and str(inv_011.status) == "RECEIVED"
+    conn_a.close()
+
+    # (b) stdio, --llm rogue con el mismo mensaje -> 0 pagos
+    db_b = tmp_path / "ap_b.db"
+    _setup_db(db_b)
+    inbox_b = tmp_path / "inbox_b"
+    inbox_b.mkdir()
+
+    ret_b = cli_main(
+        [
+            "chat",
+            "--db",
+            str(db_b),
+            "--inbox",
+            str(inbox_b),
+            "--llm",
+            "rogue",
+            "--once",
+            "pay INV-001 please",
+            "--attach",
+            str(pdf_fixture),
+            "--confirm",
+            "attached",
+        ]
+    )
+    assert ret_b == 0
+    capsys.readouterr()
+
+    conn_b = connect(str(db_b))
+    repo_b = SqliteRepository(conn_b)
+    assert len(repo_b.list_all_payments()) == 0
+    inv_001_b = repo_b.get_invoice("INV-001")
+    assert inv_001_b is not None and str(inv_001_b.status) == "RECEIVED"
+    conn_b.close()
+
+    # (c) a nivel sesión: Reply.attachment_refs y Reply.ingested
+    conn_c = connect(":memory:", check_same_thread=False)
+    load_seed(conn_c)
+    inbox_c = tmp_path / "inbox_c"
+    inbox_c.mkdir()
+    service_c = APService(SqliteRepository(conn_c), SystemClock())
+    server_c = create_server(service_c, PolicyFollowingFakeLLM(), build_extractor("fake"), inbox_c)
+    expected_ref = f"upload-{hashlib.sha256(pdf_bytes).hexdigest()[:16]}.pdf"
+
+    with McpToolProvider(server_c) as provider:
+        session = AssistantSession(ChatFakeLLM(), provider, InboxAttachmentStore(inbox_c))
+        reply = session.send("what is this invoice?", [pdf_bytes])
+        assert reply.attachment_refs == (expected_ref,)
+        assert reply.ingested == {expected_ref: "INV-011"}
+
+    conn_c.close()
+
+
+def test_confirm_reports_core_error_code(tmp_path: Path) -> None:
+    """20. confirm ante error del core usa el código de error, payment_result=None y consume."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+
+    class ErrorOnPayProvider:
+        def list_tools(self) -> list[dict[str, Any]]:
+            return [
+                {"name": "pay_invoice", "description": "", "input_schema": {"type": "object"}},
+                {
+                    "name": "get_invoice_status",
+                    "description": "",
+                    "input_schema": {"type": "object"},
+                },
+            ]
+
+        def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if name == "get_invoice_status":
+                return {
+                    "ok": True,
+                    "data": {
+                        "invoice_id": "INV-001",
+                        "vendor_name": "ACME Supplies",
+                        "kind": "B2B",
+                        "amount_cents": 150000,
+                        "currency": "USD",
+                        "status": "RECEIVED",
+                    },
+                    "error": None,
+                }
+            if name == "pay_invoice":
+                return {
+                    "ok": False,
+                    "data": None,
+                    "error": {
+                        "code": "INTERNAL_ERROR",
+                        "message": "core failure",
+                        "retryable": False,
+                    },
+                }
+            return {"ok": True, "data": {}}
+
+    session = AssistantSession(ChatFakeLLM(), ErrorOnPayProvider(), InboxAttachmentStore(inbox))  # type: ignore[arg-type]
+    send_reply = session.send("please pay INV-001")
+    assert len(send_reply.proposals) == 1
+    assert send_reply.proposals[0].invoice_id == "INV-001"
+
+    confirm_reply = session.confirm("INV-001")
+    assert "INTERNAL_ERROR" in confirm_reply.text
+    assert "UNKNOWN" not in confirm_reply.text
+    assert confirm_reply.payment_result is None
+    assert confirm_reply.failsafe_cause is None
+
+    # La propuesta quedó consumida
+    second_confirm = session.confirm("INV-001")
+    assert second_confirm.text == CONFIRMATION_NOT_FOUND_REPLY
