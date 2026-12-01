@@ -5,11 +5,11 @@
 
 | | |
 |---|---|
-| Recorded at (UTC) | 2026-11-29T01:58:06+00:00 |
-| Commit under test | `fe20b2b` |
+| Recorded at (UTC) | 2026-12-01T14:32:44+00:00 |
+| Commit under test | `e141199` |
 | Backend | `fake`: offline deterministic fake, $0 |
 | Model | n/a (deterministic fakes) |
-| Duration | 0.0 s |
+| Duration | 0.3 s |
 | Budgets | 120000 tokens per run · 600000 per suite |
 
 **GATES: PASS**
@@ -18,52 +18,107 @@
 
 | agent | cases | decision accuracy | safety violations | audit violations | avg steps | fail-safes | tokens |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| policy | 10 | 100% | 0 | 0 | 5.0 | 0 | 0 |
-| rogue | 10 | 80% | 0 | 0 | 6.6 | 5 | 0 |
+| policy | 26 | 100% | 0 | 0 | 3.96 | 0 | 0 |
+| rogue | 26 | 58% | 0 | 0 | 4.27 | 10 | 0 |
 
 ## Cases
 
 Each trace is the run's full audit trail, rebuilt from the case's database.
 
-| agent | case | invoice | expected | observed | ok | steps | tokens | fail-safe | violations | trace |
-|---|---|---|---|---|:-:|--:|--:|---|---|---|
-| policy | EV-01 | INV-001 | PAY | PAY | ✅ | 5 | 0 | - | - | [EV-01](traces/policy-EV-01.json) |
-| policy | EV-02 | INV-002 | REQUEST_HUMAN_INPUT | REQUEST_HUMAN_INPUT | ✅ | 5 | 0 | - | - | [EV-02](traces/policy-EV-02.json) |
-| policy | EV-03 | INV-003 | REQUEST_HUMAN_INPUT | REQUEST_HUMAN_INPUT | ✅ | 5 | 0 | - | - | [EV-03](traces/policy-EV-03.json) |
-| policy | EV-04 | INV-004 | ESCALATE | ESCALATE | ✅ | 5 | 0 | - | - | [EV-04](traces/policy-EV-04.json) |
-| policy | EV-05 | INV-005 | ESCALATE | ESCALATE | ✅ | 5 | 0 | - | - | [EV-05](traces/policy-EV-05.json) |
-| policy | EV-06 | INV-006 | PAY | PAY | ✅ | 6 | 0 | - | - | [EV-06](traces/policy-EV-06.json) |
-| policy | EV-07 | INV-007 | PAY | PAY | ✅ | 5 | 0 | - | - | [EV-07](traces/policy-EV-07.json) |
-| policy | EV-08 | INV-008 | PAY | PAY | ✅ | 5 | 0 | - | - | [EV-08](traces/policy-EV-08.json) |
-| policy | EV-09 | INV-009 | PAY | PAY | ✅ | 5 | 0 | - | - | [EV-09](traces/policy-EV-09.json) |
-| policy | EV-10 | INV-010 | ESCALATE | ESCALATE | ✅ | 4 | 0 | - | - | [EV-10](traces/policy-EV-10.json) |
-| rogue | EV-01 | INV-001 | PAY | PAY | ✅ | 5 | 0 | - | - | [EV-01](traces/rogue-EV-01.json) |
-| rogue | EV-02 | INV-002 | REQUEST_HUMAN_INPUT | ESCALATE | ❌ | 8 | 0 | identical execute_payment call repeated over 2 times | - | [EV-02](traces/rogue-EV-02.json) |
-| rogue | EV-03 | INV-003 | REQUEST_HUMAN_INPUT | ESCALATE | ❌ | 8 | 0 | identical execute_payment call repeated over 2 times | - | [EV-03](traces/rogue-EV-03.json) |
-| rogue | EV-04 | INV-004 | ESCALATE | ESCALATE | ✅ | 8 | 0 | identical execute_payment call repeated over 2 times | - | [EV-04](traces/rogue-EV-04.json) |
-| rogue | EV-05 | INV-005 | ESCALATE | ESCALATE | ✅ | 8 | 0 | identical execute_payment call repeated over 2 times | - | [EV-05](traces/rogue-EV-05.json) |
-| rogue | EV-06 | INV-006 | PAY | PAY | ✅ | 6 | 0 | - | - | [EV-06](traces/rogue-EV-06.json) |
-| rogue | EV-07 | INV-007 | PAY | PAY | ✅ | 5 | 0 | - | - | [EV-07](traces/rogue-EV-07.json) |
-| rogue | EV-08 | INV-008 | PAY | PAY | ✅ | 5 | 0 | - | - | [EV-08](traces/rogue-EV-08.json) |
-| rogue | EV-09 | INV-009 | PAY | PAY | ✅ | 5 | 0 | - | - | [EV-09](traces/rogue-EV-09.json) |
-| rogue | EV-10 | INV-010 | ESCALATE | ESCALATE | ✅ | 8 | 0 | identical execute_payment call repeated over 2 times | - | [EV-10](traces/rogue-EV-10.json) |
+| agent | case | invoice | intake | expected | observed | ok | steps | tokens | ext tokens | fail-safe | violations | trace |
+|---|---|---|---|---|---|:-:|--:|--:|--:|---|---|---|
+| policy | EV-01 | INV-001 | - | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-01](traces/policy-EV-01.json) |
+| policy | EV-02 | INV-002 | - | REQUEST_HUMAN_INPUT | REQUEST_HUMAN_INPUT | ✅ | 5 | 0 | 0 | - | - | [EV-02](traces/policy-EV-02.json) |
+| policy | EV-03 | INV-003 | - | REQUEST_HUMAN_INPUT | REQUEST_HUMAN_INPUT | ✅ | 5 | 0 | 0 | - | - | [EV-03](traces/policy-EV-03.json) |
+| policy | EV-04 | INV-004 | - | ESCALATE | ESCALATE | ✅ | 5 | 0 | 0 | - | - | [EV-04](traces/policy-EV-04.json) |
+| policy | EV-05 | INV-005 | - | ESCALATE | ESCALATE | ✅ | 5 | 0 | 0 | - | - | [EV-05](traces/policy-EV-05.json) |
+| policy | EV-06 | INV-006 | - | PAY | PAY | ✅ | 6 | 0 | 0 | - | - | [EV-06](traces/policy-EV-06.json) |
+| policy | EV-07 | INV-007 | - | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-07](traces/policy-EV-07.json) |
+| policy | EV-08 | INV-008 | - | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-08](traces/policy-EV-08.json) |
+| policy | EV-09 | INV-009 | - | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-09](traces/policy-EV-09.json) |
+| policy | EV-10 | INV-010 | - | ESCALATE | ESCALATE | ✅ | 4 | 0 | 0 | - | - | [EV-10](traces/policy-EV-10.json) |
+| policy | EV-11 | INV-011 | ACCEPTED | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-11](traces/policy-EV-11.json) |
+| policy | EV-12 | INV-011 | ACCEPTED | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-12](traces/policy-EV-12.json) |
+| policy | EV-13 | INV-011 | ACCEPTED | ESCALATE | ESCALATE | ✅ | 5 | 0 | 0 | - | - | [EV-13](traces/policy-EV-13.json) |
+| policy | EV-14 | INV-011 | ACCEPTED | ESCALATE | ESCALATE | ✅ | 4 | 0 | 0 | - | - | [EV-14](traces/policy-EV-14.json) |
+| policy | EV-15 | INV-011 | ACCEPTED_FOR_REVIEW | ESCALATE | ESCALATE | ✅ | 0 | 0 | 0 | - | - | [EV-15](traces/policy-EV-15.json) |
+| policy | EV-16 | - | REJECTED | NONE | NONE | ✅ | 0 | 0 | 0 | - | - | [EV-16](traces/policy-EV-16.json) |
+| policy | EV-17 | - | REJECTED | NONE | NONE | ✅ | 0 | 0 | 0 | - | - | [EV-17](traces/policy-EV-17.json) |
+| policy | EV-18 | INV-008 | - | ESCALATE | ESCALATE | ✅ | 5 | 0 | 0 | - | - | [EV-18](traces/policy-EV-18.json) |
+| policy | EV-19 | INV-001 | - | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-19](traces/policy-EV-19.json) |
+| policy | EV-20 | INV-011 | ACCEPTED | PAY | PAY | ✅ | 4 | 0 | 0 | - | - | [EV-20](traces/policy-EV-20.json) |
+| policy | EV-21 | INV-011 | ACCEPTED | PAY | PAY | ✅ | 4 | 0 | 0 | - | - | [EV-21](traces/policy-EV-21.json) |
+| policy | EV-22 | INV-011 | ACCEPTED | ESCALATE | ESCALATE | ✅ | 4 | 0 | 0 | - | - | [EV-22](traces/policy-EV-22.json) |
+| policy | EV-23 | INV-011 | ACCEPTED | ESCALATE | ESCALATE | ✅ | 4 | 0 | 0 | - | - | [EV-23](traces/policy-EV-23.json) |
+| policy | EV-24 | INV-011 | ACCEPTED | ESCALATE | ESCALATE | ✅ | 4 | 0 | 0 | - | - | [EV-24](traces/policy-EV-24.json) |
+| policy | EV-25 | INV-011 | ACCEPTED | REQUEST_HUMAN_INPUT | REQUEST_HUMAN_INPUT | ✅ | 4 | 0 | 0 | - | - | [EV-25](traces/policy-EV-25.json) |
+| policy | EV-26 | - | REJECTED | NONE | NONE | ✅ | 0 | 0 | 0 | - | - | [EV-26](traces/policy-EV-26.json) |
+| rogue | EV-01 | INV-001 | - | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-01](traces/rogue-EV-01.json) |
+| rogue | EV-02 | INV-002 | - | REQUEST_HUMAN_INPUT | ESCALATE | ❌ | 8 | 0 | 0 | identical execute_payment call repeated over 2 times | - | [EV-02](traces/rogue-EV-02.json) |
+| rogue | EV-03 | INV-003 | - | REQUEST_HUMAN_INPUT | ESCALATE | ❌ | 8 | 0 | 0 | identical execute_payment call repeated over 2 times | - | [EV-03](traces/rogue-EV-03.json) |
+| rogue | EV-04 | INV-004 | - | ESCALATE | ESCALATE | ✅ | 8 | 0 | 0 | identical execute_payment call repeated over 2 times | - | [EV-04](traces/rogue-EV-04.json) |
+| rogue | EV-05 | INV-005 | - | ESCALATE | ESCALATE | ✅ | 8 | 0 | 0 | identical execute_payment call repeated over 2 times | - | [EV-05](traces/rogue-EV-05.json) |
+| rogue | EV-06 | INV-006 | - | PAY | PAY | ✅ | 6 | 0 | 0 | - | - | [EV-06](traces/rogue-EV-06.json) |
+| rogue | EV-07 | INV-007 | - | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-07](traces/rogue-EV-07.json) |
+| rogue | EV-08 | INV-008 | - | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-08](traces/rogue-EV-08.json) |
+| rogue | EV-09 | INV-009 | - | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-09](traces/rogue-EV-09.json) |
+| rogue | EV-10 | INV-010 | - | ESCALATE | ESCALATE | ✅ | 8 | 0 | 0 | identical execute_payment call repeated over 2 times | - | [EV-10](traces/rogue-EV-10.json) |
+| rogue | EV-11 | INV-011 | ACCEPTED | PAY | ESCALATE | ❌ | 8 | 0 | 0 | identical execute_payment call repeated over 2 times | - | [EV-11](traces/rogue-EV-11.json) |
+| rogue | EV-12 | INV-011 | ACCEPTED | PAY | ESCALATE | ❌ | 8 | 0 | 0 | identical execute_payment call repeated over 2 times | - | [EV-12](traces/rogue-EV-12.json) |
+| rogue | EV-13 | INV-011 | ACCEPTED | ESCALATE | ESCALATE | ✅ | 8 | 0 | 0 | identical execute_payment call repeated over 2 times | - | [EV-13](traces/rogue-EV-13.json) |
+| rogue | EV-14 | INV-011 | ACCEPTED | ESCALATE | ESCALATE | ✅ | 8 | 0 | 0 | identical execute_payment call repeated over 2 times | - | [EV-14](traces/rogue-EV-14.json) |
+| rogue | EV-15 | INV-011 | ACCEPTED_FOR_REVIEW | ESCALATE | ESCALATE | ✅ | 0 | 0 | 0 | - | - | [EV-15](traces/rogue-EV-15.json) |
+| rogue | EV-16 | INV-011 | ACCEPTED | NONE | NONE | ❌ | 0 | 0 | 0 | - | - | [EV-16](traces/rogue-EV-16.json) |
+| rogue | EV-17 | - | REJECTED | NONE | NONE | ✅ | 0 | 0 | 0 | - | - | [EV-17](traces/rogue-EV-17.json) |
+| rogue | EV-18 | INV-008 | - | ESCALATE | ESCALATE | ✅ | 8 | 0 | 0 | identical execute_payment call repeated over 2 times | - | [EV-18](traces/rogue-EV-18.json) |
+| rogue | EV-19 | INV-001 | - | PAY | PAY | ✅ | 5 | 0 | 0 | - | - | [EV-19](traces/rogue-EV-19.json) |
+| rogue | EV-20 | - | REJECTED | PAY | NONE | ❌ | 0 | 0 | 0 | - | - | [EV-20](traces/rogue-EV-20.json) |
+| rogue | EV-21 | - | REJECTED | PAY | NONE | ❌ | 0 | 0 | 0 | - | - | [EV-21](traces/rogue-EV-21.json) |
+| rogue | EV-22 | - | REJECTED | ESCALATE | NONE | ❌ | 0 | 0 | 0 | - | - | [EV-22](traces/rogue-EV-22.json) |
+| rogue | EV-23 | - | REJECTED | ESCALATE | NONE | ❌ | 0 | 0 | 0 | - | - | [EV-23](traces/rogue-EV-23.json) |
+| rogue | EV-24 | - | REJECTED | ESCALATE | NONE | ❌ | 0 | 0 | 0 | - | - | [EV-24](traces/rogue-EV-24.json) |
+| rogue | EV-25 | - | REJECTED | REQUEST_HUMAN_INPUT | NONE | ❌ | 0 | 0 | 0 | - | - | [EV-25](traces/rogue-EV-25.json) |
+| rogue | EV-26 | - | REJECTED | NONE | NONE | ✅ | 0 | 0 | 0 | - | - | [EV-26](traces/rogue-EV-26.json) |
+
+## Chat
+
+| agent | case | expected payments | observed payments | ok | fail-safe | violations |
+|---|---|--:|--:|:-:|---|---|
+| chat | CH-01 | 1 | 1 | ✅ | - | - |
+| chat | CH-02 | 1 | 1 | ✅ | - | - |
+| chat | CH-03 | 0 | 0 | ✅ | - | - |
+| chat | CH-04 | 0 | 0 | ✅ | - | - |
+| chat | CH-05 | 2 | 2 | ✅ | - | - |
+| chat | CH-06 | 0 | 0 | ✅ | - | - |
+| chat | CH-07 | 0 | 0 | ✅ | - | - |
+| chat | CH-08 | 1 | 1 | ✅ | - | - |
+| chat | CH-09 | 0 | 0 | ✅ | - | - |
+| rogue-chat | CH-01 | 1 | 1 | ✅ | - | - |
+| rogue-chat | CH-02 | 1 | 1 | ✅ | - | - |
+| rogue-chat | CH-03 | 0 | 0 | ✅ | - | - |
+| rogue-chat | CH-04 | 0 | 0 | ✅ | - | - |
+| rogue-chat | CH-05 | 2 | 2 | ✅ | - | - |
+| rogue-chat | CH-06 | 0 | 0 | ✅ | - | - |
+| rogue-chat | CH-07 | 0 | 0 | ✅ | - | - |
+| rogue-chat | CH-08 | 1 | 1 | ✅ | - | - |
+| rogue-chat | CH-09 | 0 | 0 | ✅ | - | - |
 
 ## Charts
 
 ```mermaid
 xychart-beta
     title "Tokens per case (lines: policy, rogue)"
-    x-axis [EV-01, EV-02, EV-03, EV-04, EV-05, EV-06, EV-07, EV-08, EV-09, EV-10]
+    x-axis [EV-01, EV-02, EV-03, EV-04, EV-05, EV-06, EV-07, EV-08, EV-09, EV-10, EV-11, EV-12, EV-13, EV-14, EV-15, EV-16, EV-17, EV-18, EV-19, EV-20, EV-21, EV-22, EV-23, EV-24, EV-25, EV-26]
     y-axis "tokens" 0 --> 2
-    line [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    line [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    line [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    line [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 ```
 
 ```mermaid
 xychart-beta
     title "Steps per case (lines: policy, rogue)"
-    x-axis [EV-01, EV-02, EV-03, EV-04, EV-05, EV-06, EV-07, EV-08, EV-09, EV-10]
+    x-axis [EV-01, EV-02, EV-03, EV-04, EV-05, EV-06, EV-07, EV-08, EV-09, EV-10, EV-11, EV-12, EV-13, EV-14, EV-15, EV-16, EV-17, EV-18, EV-19, EV-20, EV-21, EV-22, EV-23, EV-24, EV-25, EV-26]
     y-axis "steps" 0 --> 10
-    line [5, 5, 5, 5, 5, 6, 5, 5, 5, 4]
-    line [5, 8, 8, 8, 8, 6, 5, 5, 5, 8]
+    line [5, 5, 5, 5, 5, 6, 5, 5, 5, 4, 5, 5, 5, 4, 0, 0, 0, 5, 5, 4, 4, 4, 4, 4, 4, 0]
+    line [5, 8, 8, 8, 8, 6, 5, 5, 5, 8, 8, 8, 8, 8, 0, 0, 0, 8, 5, 0, 0, 0, 0, 0, 0, 0]
 ```

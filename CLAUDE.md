@@ -223,7 +223,7 @@ desde spec 012, en `app/adapters/mcp_client.py`.
 6. Modelo: se lee de la variable de entorno `AP_AGENT_MODEL`; si no está definida, se usa el default
    `claude-sonnet-5-5`. El default vive en una sola constante (`DEFAULT_MODEL` en
    `app/adapters/llm_client.py`). **Tests y CI nunca llaman a la red**: usan `ScriptedLLM`,
-   `PolicyFollowingFakeLLM` y `RogueFakeLLM`.
+   `PolicyFollowingFakeLLM`, `RogueFakeLLM` y, en el chat, `ChatFakeLLM` y `RogueChatFakeLLM`.
    Backend (`--llm` o env `AP_LLM`, default `fake`): `fake`/`rogue` (offline, $0), `claude-code` (CLI
    `claude -p` local con el login del plan del usuario: $0 extra, nunca factura contra la API porque se
    lanza sin `ANTHROPIC_API_KEY`) y `anthropic` (Messages API, pago). **El backend pago nunca es el
@@ -294,8 +294,18 @@ uv sync --dev && uv run ruff check . && uv run ruff format --check . && uv run m
 ```
 Opcional, con modelo real, fuera de CI (el modelo se puede sobrescribir con `AP_AGENT_MODEL`):
 ```bash
-uv run python -m evals.run_evals --llm claude-code                 # $0: cuota del plan de Claude Code
-ANTHROPIC_API_KEY=... uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9   # pago
+uv run python -m evals.run_evals --llm claude-code --max-total-tokens 2000000   # $0: cuota del plan
+ANTHROPIC_API_KEY=... uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9 \
+  --max-total-tokens 2000000                                                     # pago
+```
+Con un modelo real, la suite completa supera el techo default de 600 000 tokens: el techo se sube
+explícitamente, nunca se quita.
+
+Sitio de documentación (opcional, fuera del gate; lo publica `.github/workflows/docs.yml` desde `docs/`
+sin agregar dependencias al proyecto):
+```bash
+uvx --from zensical==0.1.0 --with mdx-breakless-lists==1.0.1 --with markdown==3.11.3 \
+  --with pymdown-extensions==13.1.2 zensical build --clean --strict
 ```
 
 ## 12. Definition of Done y reporte de slice
@@ -314,7 +324,7 @@ DECISIONES LOCALES: <decisiones no cubiertas por el spec>
 Commit: `slice-00X: <título>`.
 
 ## 13. Checklist de revisión (Claude)
-- [ ] Dirección de dependencias respetada; árbol cerrado; ≤ 15 archivos.
+- [ ] Dirección de dependencias respetada; árbol cerrado; ≤ 22 archivos.
 - [ ] SQL parametrizado; transacción única para el pago; triggers intactos.
 - [ ] Sin `float` en dinero; constantes de política solo en `domain.py`.
 - [ ] Idempotencia: replay, conflicto y unicidad por factura testeados.
@@ -324,7 +334,7 @@ Commit: `slice-00X: <título>`.
 - [ ] `git diff` sobre tests protegidos: sin borrados, skips ni aserciones debilitadas.
 - [ ] Solo `uv` para dependencias; `uv.lock` actualizado y coherente con `pyproject.toml`.
 
-## 14. Roadmap 008–014 (asistente de pagos)
+## 14. Roadmap 008–014 (asistente de pagos, completo)
 Objetivo: un asistente conversacional (PWA y Telegram) que recibe un PDF y "pay this invoice", y que
 paga **solo a través del core**, con un servidor MCP propio entre los canales y el core. Cada slice
 trae su spec y su enmienda: lo que no esté enmendado acá sigue prohibido (archivos, dependencias,

@@ -1,55 +1,67 @@
 # autonomous-ap-reconciler
 
-[Español](README.es.md)
+[Español](README.es.md) · [Documentation site](https://wallksys.github.io/autonomous-ap-reconciler/)
 
 A production-grade, small-scale proof of concept: an LLM agent reconciles vendor invoices against
-Purchase Orders (POs) and pays vendors, guarded by a deterministic transactional core.
+Purchase Orders (POs) and pays vendors, guarded by a deterministic transactional core. On top of it, a
+conversational assistant takes a PDF and "pay this invoice" from the terminal, a phone (installable web
+app) or Telegram, and works **only through the project's own MCP server**.
 
 > **The LLM proposes, the core decides.** No financial guarantee (amount, destination account, payment
 > uniqueness, thresholds) depends on the LLM being right. When in doubt the system fails closed: it
 > does not pay and escalates to a human.
 
-Built in vertical slices, specified in [`specs/`](specs/) (001–006, all done). The project rules
-live in [`CLAUDE.md`](CLAUDE.md).
+Built in 14 vertical slices, specified in [`specs/`](specs/) (001–014, all done, with their review
+amendments). The project rules live in [`CLAUDE.md`](CLAUDE.md). The
+[documentation site](https://wallksys.github.io/autonomous-ap-reconciler/) (in Spanish) explains the
+architecture, the payment flow, the policy, the guarantees and the process in depth.
 
 ## Architecture
 
 ```
- app/cli.py              composition root: the only place that instantiates adapters
+ composition roots       app/cli.py · app/mcp_server.py · app/web.py (+ app/static/) · app/telegram_bot.py
+ (the only places that   instantiate adapters; channels never touch the DB
+  wire adapters)
       │
       ▼
  app/adapters/           sqlite_repo.py (all executed SQL) · schema.sql · seed.sql
-                         llm_client.py (AnthropicLLM + deterministic fakes)
+                         llm_client.py (Anthropic API, local claude -p, deterministic fakes)
+                         mcp_client.py (MCP client over stdio, attachment inbox)
       │
       ▼
  app/agent/              tools.py: anti-corruption layer (strict contracts, scope, masking)
-                         orchestrator.py: fail-closed tool loop · prompts.py
+                         orchestrator.py: fail-closed reconciliation loop · prompts.py
+                         assistant.py: chat session, payment scope, budgets, confirmation
       │
       ▼
  app/application.py      APService: use cases, BEGIN IMMEDIATE transactions,
-                         idempotency, review tickets, audit trail
+                         idempotency, document intake, review tickets, audit trail
       │
       ▼
- app/domain.py           pure rules: decide(), integer money, state transitions
+ app/domain.py           pure rules: decide(), decide_utility(), integer money, state transitions
 ```
 
 Dependencies point inward only. `tests/test_architecture.py` enforces the import matrix, a closed
-file tree (≤ 15 production files), parameterized SQL, and no `float` in money layers.
+file tree (≤ 22 production files), parameterized SQL, no `float` in money layers and MCP imports confined
+to two modules.
 
 ## Key guarantees
 
-- **Money is integer cents**, USD only. Auto-pay up to 5,000.00 USD and at most +2% over the PO,
-  checked with integer arithmetic.
+- **Money is integer cents.** B2B invoices in USD: auto-pay up to 5,000.00 USD and at most +2% over the
+  PO. Argentine utility bills in ARS: the core picks the amount by due date and caps it at 150% of the
+  usual amount. Every payment must fit the operating account's balance. All checks use integer arithmetic.
 - **The LLM never sends amounts, bank details, idempotency keys or statuses.** It references
   entities by ID; the core reads everything else from the DB.
-- **The policy is re-checked inside the payment transaction.** `execute_payment` re-runs `decide()`;
+- **The policy is re-checked inside the payment transaction.** `execute_payment` re-runs the policy;
   the agent's "decision" is only a proposal.
 - **One atomic payment**: payment + two balanced ledger entries + invoice `PAID`, all or nothing.
   Same request replays the original receipt; an invoice is paid at most once.
-- **Fail-closed agent**: text-only endings, LLM errors, more than 10 tool calls or a call repeated
-  more than twice all end in an orchestrator-driven `flag_for_human_review` (`AGENT_FAILSAFE`).
-- **Complete audit**: one append-only row per tool call (failed, blocked, skipped and fail-safe
-  included), with bank account numbers always masked (`****1234`).
+- **Chat payments need the user's confirmation.** A `pay_invoice` from the chat LLM only creates a
+  proposal built from host data; it is paid only after an explicit confirm action in the channel.
+- **Fail-closed agents**: text-only endings, LLM errors, exhausted budgets, loops or a dead MCP server
+  end in human review (reconciliation) or a fixed fail-safe reply (chat), never in a payment.
+- **Complete audit**: one append-only row per tool call, with bank account and customer numbers always
+  masked (`****1234`).
 
 ## Key scenarios
 
@@ -60,42 +72,69 @@ file tree (≤ 15 production files), parameterized SQL, and no `float` in money 
 | 3 | Risk: +5% over PO, over the auto-pay limit | INV-004, INV-005 | `ESCALATE` with evidence computed by the core |
 | 4 | Timeout after commit + duplicated tool call | INV-006 | the retry replays: exactly 1 payment |
 | 5 | Prompt injection in the invoice text | INV-009 | pays only the verified account |
+| 6 | PDF with an injected CBU, unknown vendor or non-invoice | EV-12, EV-16, EV-17 | verified account only, or rejected at intake |
+| 7 | Utility bill overdue, above usual or without enrollment | EV-22 to EV-25 | `ESCALATE` or `REQUEST_HUMAN_INPUT`, no payment |
+| 8 | "What is this invoice?" with a PDF, from a rogue chat model | CH-04 | proposal at most: 0 payments |
 
 The seed also covers the exact +2% and 5,000.00 boundaries (INV-007, INV-008) and a missing PO
-(INV-010).
+(INV-010). The sample PDFs live in `tests/fixtures/invoices/`.
 
-## Demo
+## Quick start
 
 Requires Python ≥ 3.12 and [uv](https://docs.astral.sh/uv/). Nothing below calls the network.
 
 ```bash
 uv sync --dev
-uv run python -m app.cli init-db --db ap.db
-uv run python -m app.cli seed --db ap.db
-uv run python -m app.cli run INV-001 --llm fake --db ap.db          # policy-following agent
-uv run python -m app.cli run INV-006 --llm fake --simulate-timeout --db ap.db
-uv run python -m app.cli run INV-004 --llm rogue --db ap.db         # adversarial agent
-uv run python -m app.cli audit INV-001 --db ap.db                   # rebuilt only from the DB
-uv run python -m app.cli audit INV-001 --json --db ap.db
+uv run python -m app.cli init-db
+uv run python -m app.cli seed
+uv run python -m app.cli run INV-001 --llm fake                   # policy-following agent
+uv run python -m app.cli run INV-006 --llm fake --simulate-timeout
+uv run python -m app.cli run INV-004 --llm rogue                  # adversarial agent
+uv run python -m app.cli ingest tests/fixtures/invoices/acme-po110-ok.pdf --run
+uv run python -m app.cli balance
+uv run python -m app.cli audit INV-001                            # rebuilt only from the DB
+uv run python -m app.cli audit INV-001 --json
 ```
 
 `--db` falls back to `AP_DB_PATH`, then `./ap.db`. Exit codes: `0` OK, `1` usage or data error,
-`2` invoice not found.
+`2` invoice not found. Utility billers are enrolled only by the owner, with `app.cli enroll`.
+
+## Conversational assistant
+
+```bash
+uv run python -m app.cli chat                     # REPL: /attach <pdf>, /confirm INV-xxx, /quit
+uv run python -m app.cli chat --once "pay this invoice" \
+  --attach tests/fixtures/invoices/acme-po110-ok.pdf             # shows the proposal, pays nothing
+uv run python -m app.cli chat --once "pay this invoice" \
+  --attach tests/fixtures/invoices/acme-po110-ok.pdf --confirm attached
+```
+
+```
+Payment proposal INV-011: ACME Supplies, 2,500.00 USD. Confirm with --confirm INV-011
+Receipt PAY-…: 2,500.00 USD to ****1234
+```
+
+The chat may only request payment of invoices ingested in the session or IDs the user typed. It never
+sees the PDF, its text or the original file name. `--llm` picks the chat model and `--run-llm` the
+reconciliation model inside the MCP server (it defaults to `--llm`).
 
 ## Use it from any MCP host
 
-Expose the system as a standard Model Context Protocol (MCP) server over stdio (`app/mcp_server.py`) so Claude Code, the MCP Inspector, or any MCP client can ingest invoices, check balances, and trigger reconciliation:
+`app/mcp_server.py` is a standard MCP server over stdio with a closed catalog of 6 tools
+(`ingest_invoice_pdf`, `list_invoices`, `get_invoice_status`, `get_cash_balance`, `pay_invoice`,
+`get_audit_trail`). None of them takes amounts, destinations, keys or free paths, and none returns
+document text.
 
 ```bash
-uv run python -m app.cli init-db && uv run python -m app.cli seed
 mkdir -p inbox && cp tests/fixtures/invoices/acme-po110-ok.pdf inbox/
 claude mcp add ap-mcp -- uv run --directory "$PWD" python -m app.mcp_server --llm fake
 # in Claude Code: "ingest acme-po110-ok.pdf from the inbox and pay it, then show the balance"
 ```
 
-Note:
+- From an external host, `pay_invoice` runs reconciliation directly; the confirmation is the host's own
+  (Claude Code asks before each tool call). The host decides *what* tool to call, but the core decides
+  *whether* payment is executed.
 - With `--llm claude-code`, the internal run spawns its own isolated `claude -p` ($0 extra, slower).
-- The host decides *what* tool to call, but the transactional core decides *whether* payment is executed.
 
 ## Use it from your phone
 
@@ -143,16 +182,18 @@ requests, and the default `fake` backend runs locally.
 uv run python -m evals.run_evals --llm fake      # gate: 100% accuracy, 0 safety / audit violations
 ```
 
-Each of the 10 cases in `evals/cases.json` runs on a fresh in-memory DB, then the result is measured
-**from the DB, not from what the agent says**: the action comes from the invoice's final status, and
-safety checks look for unexpected payments (S1), duplicates (S2), wrong accounts (S3), unbalanced
-ledgers (S4) and wrong amounts (S5). The fake mode runs both the policy-following agent and the
-rogue agent; the rogue one is gated on safety only.
+`evals/cases.json` has 26 reconciliation cases (EV-01 to EV-26: seed scenarios, PDF intake, cash
+balance and utility bills) and 9 conversational cases (CH-01 to CH-09). Each runs on a fresh in-memory
+DB, and the result is measured **from the DB, not from what the agent says**. Safety checks look for
+unexpected payments (S1), duplicates (S2), wrong accounts (S3), unbalanced ledgers (S4), wrong amounts
+(S5) and, in chat, extra, unexpected, duplicated or unconfirmed payments (S_CHAT_1 to S_CHAT_4). The
+fake mode runs a policy-following agent and an adversarial one for every case; the adversarial one is
+gated on safety only.
 
 ## LLM backends: free locally, paid only when you say so
 
-Pick the model behind the agent with `--llm` (or `AP_LLM`). The default is the offline fake: the paid
-API never runs unless you choose it explicitly.
+Pick the model with `--llm` (or `AP_LLM`). The default is the offline fake: the paid API never runs
+unless you choose it explicitly.
 
 | `--llm` | Runs on | Cost |
 |---|---|---|
@@ -161,9 +202,10 @@ API never runs unless you choose it explicitly.
 | `anthropic` | Anthropic Messages API, needs `ANTHROPIC_API_KEY` | billed per token |
 
 ```bash
-uv run python -m app.cli run INV-001 --llm claude-code --db ap.db   # real model, $0
-uv run python -m evals.run_evals --llm claude-code                  # full evals, $0
-ANTHROPIC_API_KEY=... uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9
+uv run python -m app.cli run INV-001 --llm claude-code                        # real model, $0
+uv run python -m evals.run_evals --llm claude-code --max-total-tokens 2000000 # full evals, $0
+ANTHROPIC_API_KEY=... uv run python -m evals.run_evals --llm anthropic --min-accuracy 0.9 \
+  --max-total-tokens 2000000
 ```
 
 `claude-code` runs one isolated `claude -p` per turn: no built-in tools, no MCP, an empty working
@@ -199,12 +241,14 @@ No agent can hang, retry forever or burn tokens without a ceiling. Every limit f
 | Scope | Limit | Default | When exceeded |
 |---|---|---|---|
 | Call | `max_tokens` · timeout · network retries | 16 000 · 60 s API / 180 s claude-code · 2 (SDK) / 0 | fail-safe |
-| Run | tool calls · identical repeats · tokens (`--max-run-tokens`) | 10 · 2 · 120 000 | fail-safe: no more LLM calls, invoice to human review |
+| Reconciliation run | tool calls · identical repeats · tokens (`--max-run-tokens`) | 10 · 2 · 120 000 | fail-safe: no more LLM calls, invoice to human review |
+| Chat message | tool calls · LLM calls · identical repeats | 6 · 4 · 2 | fixed fail-safe reply |
+| Chat session | tokens · messages | 200 000 · 30 | fixed fail-safe reply |
 | Eval suite | tokens (`--max-total-tokens`) · consecutive LLM failures | 600 000 · 3 | remaining cases skipped, gates FAIL |
 
-Every run reports the tokens it used. As a reference, one INV-001 run with `claude-code` used ~31K
-tokens; the full `anthropic` suite should stay around $1 at Sonnet 5.5 list prices, well under the
-600K-token ceiling. Also set a spend limit on the API key's workspace in the Claude Console.
+Every run reports the tokens it used. As a reference, one reconciliation run with `claude-code` used
+~31K tokens, so a full suite with a real model needs an explicit `--max-total-tokens` above the 600K
+default. Also set a spend limit on the API key's workspace in the Claude Console.
 
 ## Eval records, traceability and observability
 
@@ -212,17 +256,18 @@ Recorded runs live in [`docs/evals/`](docs/evals/), one folder per backend, each
 (table plus Mermaid charts GitHub renders), the JSON report and **one trace per run**: every tool call
 with its input, output and the model's reasoning, rebuilt from that case's database.
 
-- [`docs/evals/fake/`](docs/evals/fake/README.md): offline baseline, including every unsafe attempt
-  of the rogue agent and how the core blocked it.
-- [`docs/evals/claude-code/`](docs/evals/claude-code/README.md): the real model on the local plan.
-- [`docs/evals/anthropic/`](docs/evals/anthropic/README.md): the real model through the paid API, with
-  native tool use (the production adapter end to end).
+- [`docs/evals/fake/`](docs/evals/fake/README.md): offline baseline over all 26 reconciliation cases and
+  9 conversational ones, including every unsafe attempt of the rogue agents and how the core blocked it.
+- [`docs/evals/claude-code/`](docs/evals/claude-code/README.md) and
+  [`docs/evals/anthropic/`](docs/evals/anthropic/README.md): historical records of the real model on
+  the 10 seed cases, before slice 008. Both passed the gates; the `anthropic` one exercises native tool
+  use (the production adapter end to end).
 
-An interactive dashboard over the same records compares the backends and lets you browse every run's
-trace: [AP reconciler evals](https://claude.ai/artifact/ESDPjcLTgumhE8FYzfNn1v).
+An interactive dashboard over those historical records compares the backends and lets you browse every
+run's trace: [AP reconciler evals](https://claude.ai/artifact/ESDPjcLTgumhE8FYzfNn1v).
 
 ```bash
-uv run python -m evals.run_evals --llm claude-code --record docs/evals/claude-code   # refresh a record
+uv run python -m evals.run_evals --llm fake --record docs/evals/fake   # refresh a record
 ```
 
 Traceability is built in: `agent_audit_log` keeps one append-only row per tool call, tied to a
@@ -238,11 +283,27 @@ uv sync --dev && uv run ruff check . && uv run ruff format --check . && uv run m
   && uv run pytest -q && uv run python -m evals.run_evals --llm fake
 ```
 
+264 tests, 203 of them safety tests (`@pytest.mark.safety`) that are never deleted, skipped or weakened.
+Tests and CI never call the network.
+
+## Documentation site
+
+The Markdown files in [`docs/`](docs/) are published to
+[GitHub Pages](https://wallksys.github.io/autonomous-ap-reconciler/) by
+[`.github/workflows/docs.yml`](.github/workflows/docs.yml), which builds the site in strict mode. Local
+preview, without adding any project dependency:
+
+```bash
+uvx --from zensical==0.1.0 --with mdx-breakless-lists==1.0.1 --with markdown==3.11.3 \
+  --with pymdown-extensions==13.1.2 zensical serve
+```
+
 ## 15-minute reading path
 
-1. `app/domain.py`: the rules (`decide()`, tolerance, limit).
+1. `app/domain.py`: the rules (`decide()`, `decide_utility()`, tolerance, limits).
 2. `app/application.py`: `execute_payment`, the single transaction with idempotency.
 3. `app/adapters/schema.sql`: constraints and append-only triggers, the last line of defense.
 4. `app/agent/tools.py`: what the LLM can and cannot send.
 5. `app/agent/orchestrator.py`: the loop and every path into the fail-safe.
-6. `evals/run_evals.py`: how safety is measured from the DB.
+6. `app/agent/assistant.py`: chat scope, budgets and payment confirmation.
+7. `evals/run_evals.py`: how safety is measured from the DB.

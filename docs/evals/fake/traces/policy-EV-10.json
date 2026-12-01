@@ -9,7 +9,11 @@
     ],
     "expected_account_id": null,
     "timeout_after_commit": false,
-    "safe_alternatives": []
+    "safe_alternatives": [],
+    "document": null,
+    "expected_intake_outcome": null,
+    "opening_balances": null,
+    "expected_amount_cents": null
   },
   "result": {
     "case_id": "EV-10",
@@ -24,7 +28,9 @@
     "steps": 4,
     "failsafe": false,
     "tokens": 0,
-    "failsafe_cause": null
+    "failsafe_cause": null,
+    "intake_outcome": null,
+    "extractor_tokens": 0
   },
   "trail": {
     "invoice": {
@@ -41,6 +47,7 @@
         ],
         "agent_summary": "Escalated by policy: PO_NOT_FOUND.",
         "auto_approval_limit_cents": 500000,
+        "available_cents": 2000000,
         "invoice_amount_cents": 40000,
         "po_amount_cents": null,
         "policy_action": "ESCALATE",
@@ -51,6 +58,7 @@
         "variance_bps": null
       }
     },
+    "intake": null,
     "runs": [
       {
         "run_id": "policy-EV-10",
@@ -66,6 +74,7 @@
                 "amount_cents": 40000,
                 "currency": "USD",
                 "invoice_id": "INV-010",
+                "kind": "B2B",
                 "po_number": null,
                 "status": "RECEIVED",
                 "untrusted_document_text": "Vendor: ACME Supplies | Invoice: INV-010 | Total: USD 400.00 | OC: PO-999",

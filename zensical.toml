@@ -1,0 +1,92 @@
+# Documentation site published to GitHub Pages by .github/workflows/docs.yml.
+# The Markdown files in docs/ are the only source: the site adds no content of its own.
+# Local preview (no project dependency is added, CLAUDE.md §9):
+#   uvx --from zensical==0.1.0 --with mdx-breakless-lists==1.0.1 --with markdown==3.11.3 \
+#     --with pymdown-extensions==13.1.2 zensical serve
+
+[project]
+site_name = "AP Reconciler · Documentación"
+site_description = "Un agente LLM concilia y paga facturas, protegido por un core transaccional determinista."
+site_url = "https://wallksys.github.io/autonomous-ap-reconciler/"
+repo_url = "https://github.com/WallKsys/autonomous-ap-reconciler"
+repo_name = "WallKsys/autonomous-ap-reconciler"
+edit_uri = "blob/main/docs/"
+docs_dir = "docs"
+site_dir = "site"
+
+# Generated eval records (snapshot, JSON report and traces): shown on GitHub, outside the site.
+exclude_docs = """
+evals/
+"""
+
+nav = [
+  { "Inicio" = "index.md" },
+  { "Sistema" = [
+    { "Arquitectura" = "arquitectura.md" },
+    { "Flujo de un pago" = "flujo-de-pago.md" },
+    { "Política de pago" = "politica.md" },
+    { "Garantías y seguridad" = "garantias.md" },
+  ] },
+  { "Uso" = [
+    { "Canales" = "canales.md" },
+    { "Evals" = "evals.md" },
+  ] },
+  { "Proceso" = "proceso.md" },
+  { "En GitHub" = [
+    { "README e inicio rápido" = "https://github.com/WallKsys/autonomous-ap-reconciler#readme" },
+    { "Constitución (CLAUDE.md)" = "https://github.com/WallKsys/autonomous-ap-reconciler/blob/main/CLAUDE.md" },
+    { "Specs" = "https://github.com/WallKsys/autonomous-ap-reconciler/tree/main/specs" },
+    { "Registros de evals" = "https://github.com/WallKsys/autonomous-ap-reconciler/tree/main/docs/evals" },
+  ] },
+]
+
+[project.theme]
+language = "es"
+features = [
+  "content.action.view",
+  "content.code.copy",
+  "navigation.footer",
+  "navigation.instant",
+  "navigation.path",
+  "navigation.sections",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+  "toc.follow",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Usar el modo claro"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Usar el modo oscuro"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Usar la preferencia del sistema"
+
+# Only extensions that keep the GitHub rendering of the same files.
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+footnotes = {}
+md_in_html = {}
+tables = {}
+toc.permalink = true
+mdx_breakless_lists = {}
+pymdownx.betterem = {}
+pymdownx.details = {}
+pymdownx.highlight.anchor_linenums = true
+pymdownx.inlinehilite = {}
+pymdownx.magiclink = {}
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tasklist.custom_checkbox = true

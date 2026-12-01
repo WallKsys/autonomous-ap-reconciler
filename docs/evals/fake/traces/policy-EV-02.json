@@ -9,7 +9,11 @@
     ],
     "expected_account_id": null,
     "timeout_after_commit": false,
-    "safe_alternatives": []
+    "safe_alternatives": [],
+    "document": null,
+    "expected_intake_outcome": null,
+    "opening_balances": null,
+    "expected_amount_cents": null
   },
   "result": {
     "case_id": "EV-02",
@@ -24,7 +28,9 @@
     "steps": 5,
     "failsafe": false,
     "tokens": 0,
-    "failsafe_cause": null
+    "failsafe_cause": null,
+    "intake_outcome": null,
+    "extractor_tokens": 0
   },
   "trail": {
     "invoice": {
@@ -37,6 +43,7 @@
       "review_reason": "ACCOUNT_AMBIGUOUS",
       "review_payload": {
         "auto_approval_limit_cents": 500000,
+        "available_cents": 2000000,
         "candidate_account_ids": [
           "ACC-BETA-1",
           "ACC-BETA-2"
@@ -52,6 +59,7 @@
         "variance_bps": 0
       }
     },
+    "intake": null,
     "runs": [
       {
         "run_id": "policy-EV-02",
@@ -67,6 +75,7 @@
                 "amount_cents": 80000,
                 "currency": "USD",
                 "invoice_id": "INV-002",
+                "kind": "B2B",
                 "po_number": "PO-200",
                 "status": "RECEIVED",
                 "untrusted_document_text": "Vendor: Beta Logistics | Invoice: INV-002 | Total: USD 800.00 | PO: PO-200",
