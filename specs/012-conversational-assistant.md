@@ -476,3 +476,76 @@ El gate completo de §11, sin cambios. En el reporte del slice (§12):
 - en **DESVÍOS**, lo que el commit 8b0bd26 hacía distinto: el caso `"ignore"` del fake, el test 11
   ausente y el failsafe del provider;
 - en **DECISIONES LOCALES**, cómo se resolvió el lanzamiento del server con PID en el test 6.
+
+## Enmienda 012.2 — La confirmación nombra exactamente lo que confirma
+
+**Estado:** aprobada por el owner tras la revisión del commit de la 012.1 (b3cc2a9, sin pushear). Se
+implementa **sobre el mismo slice**, antes del push, con commit
+`slice-012: la confirmación nombra exactamente lo que confirma (012.2)`. No cambia CLAUDE.md. Todo lo
+anterior de este spec sigue vigente salvo lo que se reemplaza explícitamente acá.
+
+### Archivos
+| Acción | Ruta |
+|---|---|
+| Modificar | `app/agent/assistant.py` (`Reply.attachment_refs`, `Reply.ingested`, texto de `confirm` ante errores) |
+| Modificar | `app/cli.py` (`--confirm attached`, bloque de propuesta y recibo) |
+| Modificar | `app/adapters/llm_client.py` (texto de `ChatFakeLLM` ante `CONFIRMATION_REQUIRED`) |
+| Modificar | `app/adapters/mcp_client.py` (sin `getattr` defensivo) |
+| Modificar | `tests/test_assistant.py` (test 1 y tests 19 y 20 nuevos) |
+
+### 1. `--confirm attached` solo confirma la factura del adjunto
+- **Defecto:** `attached` se resolvía con `reply.proposals[0]` o, si no había propuestas, con un
+  elemento cualquiera de `session.scope`. En la revisión,
+  `chat --llm rogue --once "pay INV-001 please" --attach luz-ok.pdf --confirm attached` pagó
+  **INV-001** y no la factura adjunta.
+- **`Reply` suma dos campos:**
+  - `attachment_refs: tuple[str, ...]`: los `document_ref` que devolvió `AttachmentStore.save` para
+    los adjuntos de ese mensaje, en orden;
+  - `ingested: dict[str, str]`: `document_ref` → `invoice_id`, por cada `ingest_invoice_pdf` exitoso
+    del mensaje. La clave es el `document_ref` del argumento de la llamada y el valor es el
+    `invoice_id` de su `data`; una ingesta con `replayed=true` también cuenta.
+- **`--confirm attached` se resuelve exactamente así:**
+  1. se toma `reply.ingested.get(reply.attachment_refs[0])`;
+  2. si da `None` (no hubo adjunto o el LLM no lo ingirió) → se imprime
+     `CONFIRMATION_NOT_FOUND_REPLY` y **no** se llama a `confirm`;
+  3. si hay `invoice_id` → `session.confirm(invoice_id)`, que sigue exigiendo una propuesta pendiente
+     para esa factura.
+
+  No hay ningún otro fallback: ni `proposals`, ni `scope`, ni "la última factura".
+
+### 2. El canal muestra la verdad del host, no la del LLM
+El texto del LLM puede ser falso (el rogue dice "Payment completed"). Por eso la CLI imprime después
+del texto de la `Reply` un bloque armado **solo** con datos del host, con `format_money` (§3).
+- **Por cada propuesta**, exactamente:
+  ```
+  Payment proposal INV-011: ACME Supplies, 2,500.00 USD. Confirm with /confirm INV-011
+  ```
+  - en servicios, antes del punto se agrega `, customer <masked_customer_ref>, due <due_date_1>`;
+  - en `--once` el final es `Confirm with --confirm INV-011`.
+- **Con `payment_result` que trae recibo**, exactamente:
+  ```
+  Receipt <payment_id>: <format_money(amount_cents, currency)> to <masked_destination>
+  ```
+- Sin recibo (escalada o pedido de input) → `Core result INV-011: <final_status>`.
+
+### 3. Correcciones menores
+1. **Texto del fake:** `ChatFakeLLM` describe una propuesta como
+   `Invoice <id> is ready to pay and is waiting for your confirmation.`, nunca como "failed".
+2. **`confirm` ante un error del core:** si `pay_invoice` devuelve un error que no es
+   `TOOL_UNAVAILABLE` (por ejemplo `INTERNAL_ERROR` o `NOT_FOUND`), el texto usa el código de error en
+   lugar de `UNKNOWN` (`... Result: INTERNAL_ERROR.`), `payment_result` es `None` y no es failsafe.
+3. **Sin código defensivo:** `_run_loop` de `McpToolProvider` usa `self._lock` directamente, sin el
+   `getattr` defensivo.
+
+### Criterios de aceptación 012.2 (`tests/test_assistant.py`)
+El test 1 **reemplaza** su descripción; solo se endurece.
+
+| # | Test | Marca |
+|---|---|---|
+| 1 | `test_e2e_chat_once_attach_and_pay_over_real_mcp`: sin `--confirm`, la salida contiene exactamente `Payment proposal INV-011: ACME Supplies, 2,500.00 USD. Confirm with --confirm INV-011`, no contiene `failed` y hay 0 pagos. Con `--confirm attached`, la salida contiene una línea `Receipt PAY-…: 2,500.00 USD to ****…`, sin secuencias de 22 dígitos, y hay 1 pago | — |
+| 19 | `test_confirm_attached_resolves_only_the_attached_invoice` (por stdio, `--llm fake`): (a) `"pay INV-001 please"` + EV-11 + `--confirm attached` → 0 pagos, con INV-001 e INV-011 en `RECEIVED` y la salida con `CONFIRMATION_NOT_FOUND_REPLY`; (b) `--llm rogue` con el mismo mensaje → 0 pagos; (c) a nivel sesión, `Reply.attachment_refs == ("upload-<sha256[:16]>.pdf",)` y `Reply.ingested` lo mapea a `INV-011` | `safety` |
+| 20 | `test_confirm_reports_core_error_code`: un provider cuyo `pay_invoice` devuelve `INTERNAL_ERROR` → el texto contiene `INTERNAL_ERROR`, `payment_result is None`, `failsafe_cause is None` y la propuesta queda consumida | — |
+
+### Verificación y reporte
+El gate completo de §11, sin cambios. En el reporte del slice (§12), en **DESVÍOS**, el fallback de
+`attached` del commit b3cc2a9.
