@@ -1,0 +1,11 @@
+{
+  "name": "AP Assistant",
+  "short_name": "AP",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f6f2",
+  "theme_color": "#174e47",
+  "icons": [
+    {"src": "/icon.svg", "sizes": "any", "purpose": "any maskable", "type": "image/svg+xml"}
+  ]
+}

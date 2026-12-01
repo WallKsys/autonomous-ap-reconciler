@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#174e47">
+  <title>AP Assistant</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <script src="/app.js" defer></script>
+  <style>
+    :root {
+      color-scheme: light;
+      --page: #f5f6f2; --surface: #fff; --text: #182824;
+      --muted: #425b53; --line: #b9c9c2; --accent: #174e47; --chip: #e0eee8;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        --page: #111b19; --surface: #192823; --text: #eef6f0;
+        --muted: #b6c9bf; --line: #597268; --accent: #174e47; --chip: #2b4138;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--page); color: var(--text);
+      font: 1rem/1.5 system-ui, sans-serif;
+    }
+    [hidden] { display: none !important; }
+    main { max-width: 48rem; min-height: 100dvh; margin: auto; display: flex; flex-direction: column; }
+    header, footer { background: var(--surface); padding: 1rem; }
+    header { border-bottom: 1px solid var(--line); }
+    h1 { font-size: 1.4rem; margin: 0 0 .3rem; }
+    #balance, #status { color: var(--muted); margin: 0; }
+    #chat { flex: 1; min-height: 10rem; padding: 1rem; display: grid; align-content: start; gap: .75rem; }
+    .bubble, .proposal { padding: .75rem 1rem; border-radius: .85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .bubble { background: var(--surface); }
+    .user { background: var(--chip); justify-self: end; max-width: 92%; }
+    .proposal { border: 1px solid var(--line); background: var(--surface); }
+    .proposal p { margin: 0 0 .6rem; }
+    .chip { display: inline-block; margin: .35rem .35rem 0 0; padding: .15rem .6rem; border-radius: 1rem; background: var(--chip); font-size: .85rem; }
+    footer { position: sticky; bottom: 0; border-top: 1px solid var(--line); padding-bottom: max(1rem, env(safe-area-inset-bottom)); }
+    form, .actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+    textarea, input, button { font: inherit; }
+    textarea, input[type="password"] { color: var(--text); background: var(--page); border: 1px solid var(--line); border-radius: .5rem; padding: .5rem; }
+    textarea { width: 100%; min-height: 3rem; resize: vertical; }
+    input[type="file"] { max-width: 100%; }
+    button { min-height: 44px; padding: .4rem .8rem; background: var(--accent); color: white; border: 0; border-radius: .5rem; cursor: pointer; }
+    button:disabled { opacity: .65; cursor: default; }
+    #traces { margin-top: .75rem; display: flex; gap: .5rem; flex-wrap: wrap; }
+    dialog { max-width: min(92vw, 38rem); background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: 1rem; }
+    dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>AP Assistant</h1>
+    <p id="balance" aria-live="polite"></p>
+    <p id="status" role="status"></p>
+    <nav id="traces" aria-label="Invoice traces" hidden></nav>
+  </header>
+  <section id="chat" role="log" aria-label="Conversation"></section>
+  <footer>
+    <form id="access" hidden>
+      <label for="token">Access token</label>
+      <input id="token" type="password" required autocomplete="off">
+      <button type="submit">Connect</button>
+    </form>
+    <button id="restart" type="button" hidden>Start a new session</button>
+    <form id="composer" hidden>
+      <label for="message">Message</label>
+      <textarea id="message" maxlength="4000" rows="2"></textarea>
+      <div class="actions">
+        <label for="attachment">Attach PDF</label>
+        <input id="attachment" type="file" accept="application/pdf">
+        <button id="send" type="submit">Send</button>
+      </div>
+    </form>
+  </footer>
+</main>
+<dialog id="audit">
+  <h2>Invoice trace</h2>
+  <pre id="audit-content"></pre>
+  <button id="close-audit" type="button">Close</button>
+</dialog>
+</body>
+</html>

@@ -97,6 +97,26 @@ Note:
 - With `--llm claude-code`, the internal run spawns its own isolated `claude -p` ($0 extra, slower).
 - The host decides *what* tool to call, but the transactional core decides *whether* payment is executed.
 
+## Use it from your phone
+
+Start the web app with `uv run python -m app.web` and open the access URL printed on stderr.
+On localhost, the browser can install AP Assistant directly. Attach a PDF, ask the assistant
+to pay it, and select **Confirm payment** on the proposal for that invoice.
+
+- **Install on a phone over HTTPS.** Run
+  `cloudflared tunnel --url http://127.0.0.1:8765`. Start or restart the web app with
+  `uv run python -m app.web --public-host <host>.trycloudflare.com`, using the hostname assigned
+  by the tunnel. On the phone, open that HTTPS URL with the `#token=…` fragment from the web app's
+  startup log. Use your browser's install or Add to Home Screen command.
+- **Use it over local Wi-Fi.** Start with
+  `uv run python -m app.web --host <lan-ip> --token <private-token>`, or supply the token through
+  `AP_WEB_TOKEN`. Open the printed HTTP URL on the phone. It works as a page and home-screen
+  shortcut without a service worker.
+
+Sharing the access URL with its token grants access to request and confirm payments. When the app
+has no network connection, the installed shell shows an offline message. If MCP stops while the
+web app is running, chat fails closed until you restart `app.web`.
+
 ## Evals
 
 ```bash

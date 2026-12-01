@@ -18,6 +18,12 @@ ALLOWED_FILES: frozenset[str] = frozenset(
         "app/application.py",
         "app/cli.py",
         "app/mcp_server.py",
+        "app/web.py",
+        "app/static/index.html",
+        "app/static/app.js",
+        "app/static/sw.js",
+        "app/static/manifest.webmanifest",
+        "app/static/icon.svg",
         "app/adapters/__init__.py",
         "app/adapters/schema.sql",
         "app/adapters/seed.sql",
@@ -44,7 +50,7 @@ INIT_FILES: frozenset[str] = frozenset(
     }
 )
 
-MAX_NON_EMPTY_PRODUCTION_FILES = 15
+MAX_NON_EMPTY_PRODUCTION_FILES = 21
 
 DOMAIN_ALLOWED_STDLIB: frozenset[str] = frozenset(
     {"__future__", "dataclasses", "enum", "typing", "datetime"}
@@ -148,7 +154,7 @@ def _check_module_import_allowed(file_module: str, target: str) -> bool:
     if file_module == "app.mcp_server":
         return True
 
-    if file_module == "app.cli" or file_module == "evals" or file_module.startswith("evals."):
+    if file_module in {"app.cli", "app.web", "evals"} or file_module.startswith("evals."):
         return top != "mcp"
 
     return False
